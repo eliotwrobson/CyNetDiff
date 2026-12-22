@@ -86,6 +86,10 @@ build-frontend = "build[uv]"
 test-requires = ["pytest", "networkx", "numpy<2.3"]
 test-command = "pytest {project}/tests"
 
+[tool.cibuildwheel.linux]
+# numpy has no wheels for 32-bit Linux either, so users would need to compile it.
+archs = ["x86_64"]
+
 ### Start of static analyis tools ###
 
 [tool.mypy]
