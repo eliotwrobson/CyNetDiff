@@ -14,6 +14,11 @@ cdef struct NodeThreshold:
     float received
 
 
+cdef struct ReceivedInfluence:
+    unsigned int node
+    float received
+
+
 cdef class Cascade:
     # State of a single diffusion process. This is reused between processes, since
     # starting a new one only requires incrementing the epoch.
@@ -31,8 +36,13 @@ cdef class Cascade:
     # Only used by the linear threshold model
     cdef cvector[NodeThreshold] thresholds
 
+    # Old values of the received influence, if changes need to be undone
+    cdef bint record_changes
+    cdef cvector[ReceivedInfluence] changes
+
     cdef void start(self) noexcept nogil
     cdef void activate(self, unsigned int node) noexcept nogil
+    cdef void undo(self, size_t num_active) noexcept nogil
 
 
 cdef class DiffusionModel:
@@ -74,6 +84,7 @@ cdef class DiffusionModel:
         uint64_t first_trial,
         uint64_t last_trial,
         const float[:] node_thresholds,
+        bint cumulative,
         cvector[double]& totals,
     ) noexcept nogil
 

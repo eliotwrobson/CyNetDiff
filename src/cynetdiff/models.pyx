@@ -85,12 +85,33 @@ cdef class Cascade:
 
         self.num_active = 0
         self.newly_active = 0
+        self.record_changes = False
+        self.changes.clear()
 
     cdef inline void activate(self, unsigned int node) noexcept nogil:
         if self.last_active[node] != self.epoch:
             self.last_active[node] = self.epoch
             self.active[self.num_active] = node
             self.num_active += 1
+
+    cdef void undo(self, size_t num_active) noexcept nogil:
+        # Deactivates all but the first num_active nodes, which must be the ones that were
+        # active when record_changes was set. Thresholds that were drawn since then are
+        # kept, as they do not depend on which nodes are active.
+        cdef ReceivedInfluence change
+        cdef size_t i
+
+        for i in range(num_active, self.num_active):
+            # The epoch is never zero.
+            self.last_active[self.active[i]] = 0
+
+        self.num_active = num_active
+        self.newly_active = num_active
+
+        while self.changes.size() > 0:
+            change = self.changes.back()
+            self.changes.pop_back()
+            self.thresholds[change.node].received = change.received
 
 
 # First, the DiffusionModel base class
@@ -220,8 +241,11 @@ cdef class DiffusionModel:
         uint64_t first_trial,
         uint64_t last_trial,
         const float[:] node_thresholds,
+        bint cumulative,
         cvector[double]& totals,
     ) noexcept nogil:
+        # If cumulative is set, new seeds are added on top of the previous ones. Otherwise,
+        # each of them is added to the original seeds only.
         cdef RandomState random_state
         cdef uint64_t trial
         cdef size_t num_before
@@ -253,7 +277,12 @@ cdef class DiffusionModel:
 
                 totals[i] += self._sum_payoffs(cascade, num_before)
 
-    def _compute_totals(self, seed_set, new_seeds, random_seed, first_trial, last_trial, node_thresholds):
+                if not cumulative:
+                    if i > 0:
+                        cascade.undo(num_before)
+                    cascade.record_changes = True
+
+    def _compute_totals(self, seed_set, new_seeds, random_seed, first_trial, last_trial, node_thresholds, cumulative):
         cdef cvector[unsigned int] seeds = seed_set
         cdef cvector[unsigned int] new_seeds_vec = new_seeds
         cdef cvector[double] totals = cvector[double](new_seeds_vec.size() + 1, 0.0)
@@ -261,6 +290,7 @@ cdef class DiffusionModel:
         cdef uint64_t first = first_trial
         cdef uint64_t last = last_trial
         cdef const float[:] thresholds = node_thresholds
+        cdef bint is_cumulative = cumulative
         cdef Cascade cascade
 
         # Several threads can use the same model, so each needs its own cascade.
@@ -271,14 +301,14 @@ cdef class DiffusionModel:
 
         with nogil:
             self._run_trials(
-                cascade, seeds, new_seeds_vec, seed, first, last, thresholds, totals
+                cascade, seeds, new_seeds_vec, seed, first, last, thresholds, is_cumulative, totals
             )
 
         self._spare_cascades.append(cascade)
 
         return totals
 
-    def _marginal_gains(self, seed_set, new_seeds, num_trials, num_threads, node_thresholds):
+    def _compute_gains(self, seed_set, new_seeds, num_trials, num_threads, node_thresholds, cumulative):
         n = len(self.starts)
 
         seed_set = list(seed_set)
@@ -321,7 +351,7 @@ cdef class DiffusionModel:
 
         if num_threads == 1:
             totals = self._compute_totals(
-                seed_set, new_seeds, random_seed, 0, num_trials, node_thresholds
+                seed_set, new_seeds, random_seed, 0, num_trials, node_thresholds, cumulative
             )
         else:
             bounds = [num_trials * i // num_threads for i in range(num_threads + 1)]
@@ -336,6 +366,7 @@ cdef class DiffusionModel:
                         bounds[i],
                         bounds[i + 1],
                         node_thresholds,
+                        cumulative,
                     )
                     for i in range(num_threads)
                 ]
@@ -386,7 +417,10 @@ cdef class IndependentCascadeModel(DiffusionModel):
         return Cascade(len(self.starts), False)
 
     def compute_marginal_gains(self, seed_set, new_seeds, num_trials, *, num_threads=1):
-        return self._marginal_gains(seed_set, new_seeds, num_trials, num_threads, None)
+        return self._compute_gains(seed_set, new_seeds, num_trials, num_threads, None, True)
+
+    def compute_candidate_gains(self, seed_set, candidates, num_trials, *, num_threads=1):
+        return self._compute_gains(seed_set, candidates, num_trials, num_threads, None, False)
 
     cdef void _advance(self, Cascade cascade, RandomState* random_state) noexcept nogil:
         # Copy everything used in the loop, so that the compiler does not need to assume
@@ -520,8 +554,21 @@ cdef class LinearThresholdModel(DiffusionModel):
         num_threads=1,
         _node_thresholds=None
     ):
-        return self._marginal_gains(
-            seed_set, new_seeds, num_trials, num_threads, _node_thresholds
+        return self._compute_gains(
+            seed_set, new_seeds, num_trials, num_threads, _node_thresholds, True
+        )
+
+    def compute_candidate_gains(
+        self,
+        seed_set,
+        candidates,
+        num_trials,
+        *,
+        num_threads=1,
+        _node_thresholds=None
+    ):
+        return self._compute_gains(
+            seed_set, candidates, num_trials, num_threads, _node_thresholds, False
         )
 
     cdef void _advance(self, Cascade cascade, RandomState* random_state) noexcept nogil:
@@ -540,7 +587,10 @@ cdef class LinearThresholdModel(DiffusionModel):
         cdef size_t num_active = cascade.num_active
         cdef RandomState rng = random_state[0]
 
+        cdef bint record_changes = cascade.record_changes
+
         # Working variables
+        cdef ReceivedInfluence change
         cdef NodeThreshold* state
         cdef unsigned int node
         cdef unsigned int child
@@ -566,6 +616,11 @@ cdef class LinearThresholdModel(DiffusionModel):
                     state.received = 0.0
                     # Nodes without any influence can't activate, so exclude zero.
                     state.threshold = 1.0 - random_uniform(&rng)
+
+                if record_changes:
+                    change.node = child
+                    change.received = state.received
+                    cascade.changes.push_back(change)
 
                 state.received += influence[j]
 

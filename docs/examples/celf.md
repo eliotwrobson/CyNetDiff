@@ -16,7 +16,7 @@ the seed set which has the highest marginal gain. This is repeated until the bud
 ```python
 import typing as t
 from cynetdiff.models import DiffusionModel
-from tqdm import tqdm, trange
+from tqdm import trange
 import heapq
 
 
@@ -30,18 +30,10 @@ def celf(
     https://hautahi.com/im_greedycelf
     """
 
-    # Run the CELF algorithm
-    marg_gain = []
-
     print("Computing marginal gains.")
-    # First, compute all marginal gains
-    for node in trange(n):
-        marg_gain.append(
-            (
-                -model.compute_marginal_gains([node], [], num_trials),
-                node,
-            )
-        )
+    # First, compute the marginal gains of all nodes at once
+    gains = model.compute_candidate_gains([], list(range(n)), num_trials)[1:]
+    marg_gain = [(-gain, node) for node, gain in enumerate(gains)]
 
     # Convert to heap
     heapq.heapify(marg_gain)
@@ -55,10 +47,11 @@ def celf(
     # Greedily select remaining nodes
     for _ in trange(k - 1):
         while True:
-            current_mg, current_node = heapq.heappop(marg_gain)
+            _, current_node = heapq.heappop(marg_gain)
             new_mg_neg = -model.compute_marginal_gains(seeds, [current_node], num_trials)[1]
 
-            if new_mg_neg <= current_mg:
+            # Gains can only decrease, so no other node can be better than this
+            if not marg_gain or new_mg_neg <= marg_gain[0][0]:
                 break
             else:
                 heapq.heappush(marg_gain, (new_mg_neg, current_node))

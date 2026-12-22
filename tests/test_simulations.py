@@ -163,3 +163,78 @@ def test_invalid_arguments(model_type: t.Type[Model]) -> None:
         model_type(array.array("I", [0, 3]), array.array("I", [1, 0]))
     with pytest.raises(ValueError, match="Invalid start index"):
         model_type(array.array("I", [1, 0]), array.array("I", [1, 0]))
+
+
+@pytest.mark.parametrize("payoffs", [True, False])
+def test_ic_candidate_gains_match_separate_calls(payoffs: bool) -> None:
+    # Edges succeed or fail in the same way in every trial, so results are exact.
+    graph = nx.fast_gnp_random_graph(300, 0.02, seed=1, directed=True)
+    set_activation_uniformly_random(graph, range_end=0.25, rng=1)
+    rng = np.random.default_rng(2)
+    nx.set_edge_attributes(graph, {edge: rng.random() for edge in graph.edges}, "success_prob")
+    if payoffs:
+        nx.set_node_attributes(graph, {node: float(node % 9) for node in graph}, "payoff")
+    model, _ = networkx_to_ic_model(graph, _include_succcess_prob=True)
+
+    candidates = list(range(2, 300))
+    spread, *gains = model.compute_candidate_gains([0, 1], candidates, 3)
+    assert spread == model.compute_marginal_gains([0, 1], [], 1)[0]
+    assert gains == [model.compute_marginal_gains([0, 1], [node], 1)[1] for node in candidates]
+    assert len(set(gains)) > 5
+
+
+@pytest.mark.parametrize("payoffs", [True, False])
+def test_lt_candidate_gains_match_separate_calls(payoffs: bool) -> None:
+    model = make_model(LinearThresholdModel, payoffs=payoffs)
+    assert isinstance(model, LinearThresholdModel)
+
+    for seed in range(5):
+        thresholds = array.array("f", np.random.default_rng(seed).uniform(0.1, 1.0, 300))
+        candidates = list(range(2, 300))
+        spread, *gains = model.compute_candidate_gains([0, 1], candidates, 3, _node_thresholds=thresholds)
+
+        def separate(new_seeds: t.List[int], thresholds: array.array = thresholds) -> float:
+            return model.compute_marginal_gains([0, 1], new_seeds, 1, _node_thresholds=thresholds)[-1]
+
+        assert spread == pytest.approx(separate([]))
+        assert gains == pytest.approx([separate([node]) for node in candidates])
+        assert len(set(gains)) > 5
+
+
+@pytest.mark.parametrize("model_type", MODELS)
+def test_candidate_gains_distribution(model_type: t.Type[Model]) -> None:
+    model = make_model(model_type)
+    candidates = list(range(2, 12))
+    spread, *gains = model.compute_candidate_gains([0, 1], candidates, 100_000, num_threads=2)
+    assert spread == pytest.approx(model.compute_marginal_gains([0, 1], [], 100_000)[0], rel=0.03)
+
+    for node, gain in zip(candidates, gains, strict=True):
+        assert gain == pytest.approx(model.compute_marginal_gains([0, 1], [node], 100_000)[1], rel=0.05)
+
+
+@pytest.mark.parametrize("model_type", MODELS)
+def test_candidate_gains_threads_and_state(model_type: t.Type[Model]) -> None:
+    results = [
+        make_model(model_type, payoffs=True).compute_candidate_gains([0], [1, 2, 3], 1_001, num_threads=num_threads)
+        for num_threads in (1, 4)
+    ]
+    assert results[1] == pytest.approx(results[0], rel=1e-12)
+
+    # Later calls must not be affected by leftovers from undone changes.
+    used, unused = make_model(model_type), make_model(model_type)
+    used.compute_candidate_gains([0], list(range(1, 300)), 20)
+    unused.compute_marginal_gains([0], [], 1)
+    assert used.compute_marginal_gains([0], [5], 500) == unused.compute_marginal_gains([0], [5], 500)
+
+
+@pytest.mark.parametrize("model_type", MODELS)
+def test_candidate_gains_edge_cases(model_type: t.Type[Model]) -> None:
+    model = make_model(model_type)
+    assert len(model.compute_candidate_gains([0], [], 10)) == 1
+    assert model.compute_candidate_gains([], [1], 10)[0] == 0.0
+    with pytest.raises(ValueError, match="unique"):
+        model.compute_candidate_gains([0], [1, 1], 10)
+    with pytest.raises(ValueError, match="should not be contained"):
+        model.compute_candidate_gains([0], [0], 10)
+    with pytest.raises(ValueError, match="Invalid new seed"):
+        model.compute_candidate_gains([0], [300], 10)

@@ -258,6 +258,48 @@ class IndependentCascadeModel(DiffusionModel):
         [3.0, 1.0, 1.0]
         """
 
+    def compute_candidate_gains(
+        self,
+        seed_set: t.Iterable[int],
+        candidates: t.List[int],
+        num_trials: int,
+        *,
+        num_threads: int = 1,
+    ) -> t.List[float]:
+        """
+        Computes the marginal gain of adding each candidate to the original seed_set. Unlike
+        `compute_marginal_gains`, candidates are not added on top of each other. This is much
+        faster than a separate call for each candidate, since the diffusion process starting
+        at seed_set is only simulated once per trial.
+
+        Every gain is estimated from all trials, but the estimates of different candidates are
+        not independent of each other, as they share these simulations.
+
+        Parameters
+        ----------
+        seed_set : Iterable[int]
+            An iterable representing the current seed set. Can be empty.
+        candidates : List[int]
+            Nodes to compute marginal gains for. Can be empty.
+        num_trials : int
+            Number of randomized trials to run. Must be at least 1.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
+
+        Returns
+        ----------
+        List[float]
+            List containing computed marginal gains. First entry is average influence of the
+            seed set. Following entries are the marginal gains of each candidate in order.
+            Has length len(candidates)+1.
+
+        Examples
+        ----------
+        >>> model.compute_candidate_gains([0, 1, 2], [3, 4], 100)
+        [3.0, 1.0, 1.0]
+        """
+
 class LinearThresholdModel(DiffusionModel):
     """
     A Diffusion Model representing the Linear Threshold process. This class is a
@@ -334,5 +376,48 @@ class LinearThresholdModel(DiffusionModel):
         Examples
         ----------
         >>> model.compute_marginal_gains([0, 1, 2], [3, 4], 100)
+        [3.0, 1.0, 1.0]
+        """
+
+    def compute_candidate_gains(
+        self,
+        seed_set: t.Iterable[int],
+        candidates: t.List[int],
+        num_trials: int,
+        *,
+        num_threads: int = 1,
+        _node_thresholds: t.Optional[array.array] = None,
+    ) -> t.List[float]:
+        """
+        Computes the marginal gain of adding each candidate to the original seed_set. Unlike
+        `compute_marginal_gains`, candidates are not added on top of each other. This is much
+        faster than a separate call for each candidate, since the diffusion process starting
+        at seed_set is only simulated once per trial.
+
+        Every gain is estimated from all trials, but the estimates of different candidates are
+        not independent of each other, as they share these simulations.
+
+        Parameters
+        ----------
+        seed_set : Iterable[int]
+            An iterable representing the current seed set. Can be empty.
+        candidates : List[int]
+            Nodes to compute marginal gains for. Can be empty.
+        num_trials : int
+            Number of randomized trials to run. Must be at least 1.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
+
+        Returns
+        ----------
+        List[float]
+            List containing computed marginal gains. First entry is average influence of the
+            seed set. Following entries are the marginal gains of each candidate in order.
+            Has length len(candidates)+1.
+
+        Examples
+        ----------
+        >>> model.compute_candidate_gains([0, 1, 2], [3, 4], 100)
         [3.0, 1.0, 1.0]
         """
