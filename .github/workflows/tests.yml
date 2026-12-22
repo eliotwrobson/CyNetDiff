@@ -23,7 +23,7 @@ jobs:
           cache: true
 
       - name: Install dependencies
-        run: pdm install -G test,build --no-lock
+        run: pdm install -G test,build --frozen-lockfile
 
       - name: Run tests
         run: pdm run pytest
