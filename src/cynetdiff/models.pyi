@@ -226,7 +226,7 @@ class IndependentCascadeModel(DiffusionModel):
         _edge_probabilities: t.Optional[array.array] = None,
     ) -> None: ...
     def compute_marginal_gains(
-        self, seed_set: t.Iterable[int], new_seeds: t.List[int], num_trials: int
+        self, seed_set: t.Iterable[int], new_seeds: t.List[int], num_trials: int, *, num_threads: int = 1
     ) -> t.List[float]:
         """
         Computes the marginal gain of adding each seed in new_seeds on top of the original seed_set.
@@ -240,7 +240,10 @@ class IndependentCascadeModel(DiffusionModel):
         new_seeds : List[int]
             New seeds to compute marginal gains on. Can be empty.
         num_trials : int
-            Number of randomized trials to run.
+            Number of randomized trials to run. Must be at least 1.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
 
         Returns
         ----------
@@ -301,6 +304,7 @@ class LinearThresholdModel(DiffusionModel):
         new_seeds: t.List[int],
         num_trials: int,
         *,
+        num_threads: int = 1,
         _node_thresholds: t.Optional[array.array] = None,
     ) -> t.List[float]:
         """
@@ -315,7 +319,10 @@ class LinearThresholdModel(DiffusionModel):
         new_seeds : List[int]
             New seeds to compute marginal gains on. Can be empty.
         num_trials : int
-            Number of randomized trials to run.
+            Number of randomized trials to run. Must be at least 1.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
 
         Returns
         ----------

@@ -1,77 +1,154 @@
+# cython: boundscheck=False, wraparound=False, initializedcheck=False
+
 # Start with imports
+from concurrent.futures import ThreadPoolExecutor
+
 from cpython cimport array
-from libcpp.deque cimport deque as cdeque
-from libcpp.unordered_set cimport unordered_set as cset
+from libc.stdint cimport uint64_t
 from libcpp.algorithm cimport fill
 from libcpp.vector cimport vector as cvector
-from libcpp.unordered_map cimport unordered_map as cmap
 
 cimport cython
-import numpy.random as npr
-cimport numpy.random as npr
-from numpy.random.c_distributions cimport random_standard_uniform
-from cpython.pycapsule cimport PyCapsule_GetPointer
 
-cdef const char *capsule_name = "BitGenerator"
+import numpy as np
+
+
+# Random number generation. The simulations spend much of their time on this, so use a
+# small generator that the compiler can inline. The seed always comes from numpy.
+cdef inline uint64_t splitmix64(uint64_t* state) noexcept nogil:
+    cdef uint64_t z
+
+    state[0] += 0x9E3779B97F4A7C15ULL
+    z = state[0]
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL
+    return z ^ (z >> 31)
+
+
+cdef inline RandomState make_random_state(uint64_t seed, uint64_t stream) noexcept nogil:
+    # Hash the stream first, so that the states of different streams are unrelated.
+    cdef RandomState result
+    cdef uint64_t state = seed ^ splitmix64(&stream)
+
+    for i in range(4):
+        result.s[i] = splitmix64(&state)
+
+    return result
+
+
+cdef inline uint64_t rotate_left(uint64_t x, int k) noexcept nogil:
+    return (x << k) | (x >> (64 - k))
+
+
+cdef inline uint64_t next_random(RandomState* state) noexcept nogil:
+    # xoshiro256++ by David Blackman and Sebastiano Vigna, https://prng.di.unimi.it
+    cdef uint64_t* s = state.s
+    cdef uint64_t result = rotate_left(s[0] + s[3], 23) + s[0]
+    cdef uint64_t t = s[1] << 17
+
+    s[2] ^= s[0]
+    s[3] ^= s[1]
+    s[1] ^= s[2]
+    s[0] ^= s[3]
+    s[2] ^= t
+    s[3] = rotate_left(s[3], 45)
+
+    return result
+
+
+cdef inline double random_uniform(RandomState* state) noexcept nogil:
+    # Uniformly distributed over [0, 1), with 53 random bits
+    return <double>(next_random(state) >> 11) * (1.0 / 9007199254740992.0)
+
+
+@cython.final
+cdef class Cascade:
+    def __cinit__(self, size_t num_nodes, bint has_thresholds):
+        self.last_active.resize(num_nodes, 0)
+        self.active.resize(num_nodes)
+        self.epoch = 0
+
+        if has_thresholds:
+            self.thresholds.resize(num_nodes)
+
+        self.start()
+
+    cdef void start(self) noexcept nogil:
+        self.epoch += 1
+
+        # The epoch overflowed, so entries from old processes could look current.
+        if self.epoch == 0:
+            fill(self.last_active.begin(), self.last_active.end(), 0)
+            for i in range(self.thresholds.size()):
+                self.thresholds[i].last_used = 0
+            self.epoch = 1
+
+        self.num_active = 0
+        self.newly_active = 0
+
+    cdef inline void activate(self, unsigned int node) noexcept nogil:
+        if self.last_active[node] != self.epoch:
+            self.last_active[node] = self.epoch
+            self.active[self.num_active] = node
+            self.num_active += 1
+
 
 # First, the DiffusionModel base class
 cdef class DiffusionModel:
     def set_rng(self, rng = None):
-        self._rng = npr.default_rng(rng)
-        self.bitgen_state = <npr.bitgen_t*>PyCapsule_GetPointer(
-            self._rng.bit_generator.capsule,
-            capsule_name
+        generator = np.random.default_rng(rng)
+        self.random_state = make_random_state(
+            generator.integers(2**64, dtype=np.uint64), 0
         )
 
     def get_newly_activated_nodes(self):
-        raise NotImplementedError
+        cdef size_t i
+        for i in range(self.cascade.newly_active, self.cascade.num_active):
+            yield self.cascade.active[i]
 
     def get_activated_nodes(self):
+        cdef size_t i
+        for i in range(self.cascade.num_active):
+            yield self.cascade.active[i]
+
+    def get_num_activated_nodes(self):
+        return self.cascade.num_active
+
+    def compute_payoffs(self):
+        return self._sum_payoffs(self.cascade, 0)
+
+    cdef Cascade _make_cascade(self):
         raise NotImplementedError
 
-    cpdef void advance_model(self):
-        # Function used to advance the model one time step.
-        raise NotImplementedError
+    cdef void _advance(self, Cascade cascade, RandomState* random_state) noexcept nogil:
+        # Function used to advance a process by one time step.
+        pass
 
-    cpdef void reset_model(self):
-        raise NotImplementedError
+    cdef void _set_thresholds(self, Cascade cascade, const float[:] node_thresholds) noexcept nogil:
+        pass
 
-    cpdef void advance_until_completion(self):
-        raise NotImplementedError
+    def _init_graph(self):
+        # The simulations use nodes as indices without any further checks.
+        cdef unsigned int n = len(self.starts)
+        cdef unsigned int m = len(self.edges)
+        cdef unsigned int previous = 0
 
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef float _compute_payoff_set(
-        self,
-        cset[unsigned int]& activated_nodes,
-        float[:] payoffs,
-    ):
-        cdef float result = 0.0
+        for start in self.starts:
+            if not previous <= start <= m:
+                raise ValueError(
+                    f"Invalid start index: {start}. Must be non-decreasing and at most {m}."
+                )
+            previous = start
 
-        if payoffs is not None:
-            for node in activated_nodes:
-                result += payoffs[node]
-        else:
-            result += <float>activated_nodes.size()
+        cdef unsigned int i
+        for i in range(m):
+            if self.edges[i] >= n:
+                raise ValueError(
+                    f"Invalid node in edges: {self.edges[i]}. Must be in the range [0, {n-1}]"
+                )
 
-        return result
-
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef float _compute_payoff(
-        self,
-        cdeque[unsigned int]& activated_nodes,
-        float[:] payoffs,
-    ):
-        cdef float result = 0.0
-
-        if payoffs is not None:
-            for node in activated_nodes:
-                result += payoffs[node]
-        else:
-            result += <float>activated_nodes.size()
-
-        return result
+        self._spare_cascades = []
+        self.cascade = self._make_cascade()
 
     def set_seeds(self, seeds, seed_probs=None):
         self.original_seeds.clear()
@@ -101,6 +178,173 @@ cdef class DiffusionModel:
             )
 
         self.reset_model()
+
+    cpdef void reset_model(self):
+        cdef size_t i
+
+        self.cascade.start()
+
+        for i in range(self.original_seeds.size()):
+            if (
+                self.seed_probs.size() == 0
+                or random_uniform(&self.random_state) < self.seed_probs[i]
+            ):
+                self.cascade.activate(self.original_seeds[i])
+
+    cpdef void advance_model(self):
+        self._advance(self.cascade, &self.random_state)
+
+    cpdef void advance_until_completion(self):
+        while self.cascade.newly_active < self.cascade.num_active:
+            self._advance(self.cascade, &self.random_state)
+
+    cdef double _sum_payoffs(self, Cascade cascade, size_t first) noexcept nogil:
+        # Total payoff of all active nodes, except for the ones activated before first.
+        cdef double result = 0.0
+        cdef size_t i
+
+        if self.payoffs is None:
+            return <double>(cascade.num_active - first)
+
+        for i in range(first, cascade.num_active):
+            result += self.payoffs[cascade.active[i]]
+
+        return result
+
+    cdef void _run_trials(
+        self,
+        Cascade cascade,
+        const cvector[unsigned int]& seeds,
+        const cvector[unsigned int]& new_seeds,
+        uint64_t random_seed,
+        uint64_t first_trial,
+        uint64_t last_trial,
+        const float[:] node_thresholds,
+        cvector[double]& totals,
+    ) noexcept nogil:
+        cdef RandomState random_state
+        cdef uint64_t trial
+        cdef size_t num_before
+        cdef size_t i
+
+        for trial in range(first_trial, last_trial):
+            # Every trial has its own random numbers, so the results do not depend on
+            # how the trials are distributed over threads.
+            random_state = make_random_state(random_seed, trial)
+            cascade.start()
+
+            if node_thresholds is not None:
+                self._set_thresholds(cascade, node_thresholds)
+
+            for i in range(seeds.size()):
+                cascade.activate(seeds[i])
+
+            for i in range(new_seeds.size() + 1):
+                num_before = cascade.num_active
+
+                # There is no marginal gain if the new seed is already active.
+                if i > 0:
+                    cascade.activate(new_seeds[i - 1])
+                else:
+                    num_before = 0
+
+                while cascade.newly_active < cascade.num_active:
+                    self._advance(cascade, &random_state)
+
+                totals[i] += self._sum_payoffs(cascade, num_before)
+
+    def _compute_totals(self, seed_set, new_seeds, random_seed, first_trial, last_trial, node_thresholds):
+        cdef cvector[unsigned int] seeds = seed_set
+        cdef cvector[unsigned int] new_seeds_vec = new_seeds
+        cdef cvector[double] totals = cvector[double](new_seeds_vec.size() + 1, 0.0)
+        cdef uint64_t seed = random_seed
+        cdef uint64_t first = first_trial
+        cdef uint64_t last = last_trial
+        cdef const float[:] thresholds = node_thresholds
+        cdef Cascade cascade
+
+        # Several threads can use the same model, so each needs its own cascade.
+        try:
+            cascade = self._spare_cascades.pop()
+        except IndexError:
+            cascade = self._make_cascade()
+
+        with nogil:
+            self._run_trials(
+                cascade, seeds, new_seeds_vec, seed, first, last, thresholds, totals
+            )
+
+        self._spare_cascades.append(cascade)
+
+        return totals
+
+    def _marginal_gains(self, seed_set, new_seeds, num_trials, num_threads, node_thresholds):
+        n = len(self.starts)
+
+        seed_set = list(seed_set)
+        new_seeds = list(new_seeds)
+        new_seeds_set = set(new_seeds)
+
+        if len(new_seeds) != len(new_seeds_set):
+            raise ValueError(
+                "New seeds set must have all unique elements."
+            )
+
+        for seed in seed_set:
+            if not (isinstance(seed, int) and 0 <= seed < n):
+                raise ValueError(
+                    f"Invalid seed node: {seed}. Must be in the range [0, {n-1}]"
+                )
+            elif seed in new_seeds_set:
+                raise ValueError(
+                    f"New seed {seed} should not be contained within the seed set."
+                )
+
+        for new_seed in new_seeds:
+            if not (isinstance(new_seed, int) and 0 <= new_seed < n):
+                raise ValueError(
+                    f"Invalid new seed {new_seed}. "
+                    f"Must be integer in the range [0, {n-1}]"
+                )
+
+        if num_trials < 1:
+            raise ValueError(f"Invalid number of trials: {num_trials}. Must be at least 1.")
+
+        if num_threads < 1:
+            raise ValueError(f"Invalid number of threads: {num_threads}. Must be at least 1.")
+
+        if node_thresholds is not None:
+            assert n == len(node_thresholds)
+
+        random_seed = next_random(&self.random_state)
+        num_threads = min(num_threads, num_trials)
+
+        if num_threads == 1:
+            totals = self._compute_totals(
+                seed_set, new_seeds, random_seed, 0, num_trials, node_thresholds
+            )
+        else:
+            bounds = [num_trials * i // num_threads for i in range(num_threads + 1)]
+
+            with ThreadPoolExecutor(num_threads) as executor:
+                futures = [
+                    executor.submit(
+                        self._compute_totals,
+                        seed_set,
+                        new_seeds,
+                        random_seed,
+                        bounds[i],
+                        bounds[i + 1],
+                        node_thresholds,
+                    )
+                    for i in range(num_threads)
+                ]
+                results = [future.result() for future in futures]
+
+            totals = [sum(values) for values in zip(*results, strict=True)]
+
+        return [total / num_trials for total in totals]
+
 
 # IC Model
 cdef class IndependentCascadeModel(DiffusionModel):
@@ -136,178 +380,69 @@ cdef class IndependentCascadeModel(DiffusionModel):
         if self.payoffs is not None:
             assert len(self.starts) == len(self.payoffs)
 
-    cpdef void reset_model(self):
-        self.seen_set.clear()
-        self.work_deque.clear()
+        self._init_graph()
 
-        # Reset the work deque
-        if len(self.seed_probs) == 0:
-            self.work_deque.assign(self.original_seeds.begin(), self.original_seeds.end())
-            self.seen_set.insert(self.original_seeds.begin(), self.original_seeds.end())
-        else:
-            for i in range(self.original_seeds.size()):
-                if random_standard_uniform(self.bitgen_state) <= self.seed_probs[i]:
-                    self.work_deque.push_back(self.original_seeds[i])
-                    self.seen_set.insert(self.original_seeds[i])
+    cdef Cascade _make_cascade(self):
+        return Cascade(len(self.starts), False)
 
-    def get_newly_activated_nodes(self):
-        for node in self.work_deque:
-            yield node
+    def compute_marginal_gains(self, seed_set, new_seeds, num_trials, *, num_threads=1):
+        return self._marginal_gains(seed_set, new_seeds, num_trials, num_threads, None)
 
-    def get_activated_nodes(self):
-        for node in self.seen_set:
-            yield node
+    cdef void _advance(self, Cascade cascade, RandomState* random_state) noexcept nogil:
+        # Copy everything used in the loop, so that the compiler does not need to assume
+        # that writing to the arrays below could change it.
+        cdef const unsigned int* starts = &self.starts[0]
+        cdef const unsigned int* edges = &self.edges[0]
+        cdef const float* activation_probs = NULL
+        cdef const float* edge_probabilities = NULL
+        cdef float activation_prob = self.activation_prob
+        cdef size_t last_node = self.starts.shape[0] - 1
+        cdef size_t num_edges = self.edges.shape[0]
 
-    def get_num_activated_nodes(self):
-        return self.seen_set.size()
-
-    def compute_payoffs(self):
-        return self._compute_payoff_set(self.seen_set, self.payoffs)
-
-    def compute_marginal_gains(self, seed_set, new_seeds, num_trials):
-        cdef cvector[unsigned int] original_seeds
-        cdef cvector[unsigned int] new_seeds_vec
-        n = len(self.starts)
-
-        new_seeds_set = set(new_seeds)
-
-        if len(new_seeds) != len(new_seeds_set):
-            raise ValueError(
-                "New seeds set must have all unique elements."
-            )
-
-        for seed in seed_set:
-            if not (isinstance(seed, int) and 0 <= seed < n):
-                raise ValueError(
-                    f"Invalid seed node: {seed}. Must be in the range [0, {n-1}]"
-                )
-            elif seed in new_seeds_set:
-                raise ValueError(
-                    f"New seed {seed} should not be contained within the seed set."
-                )
-            original_seeds.push_back(seed)
-
-        for new_seed in new_seeds:
-            if not (isinstance(new_seed, int) and 0 <= new_seed < n):
-                raise ValueError(
-                    f"Invalid new seed {new_seed}. "
-                    f"Must be integer in the range [0, {n-1}]"
-                )
-            new_seeds_vec.push_back(new_seed)
-
-        cdef cvector[float] results = self._compute_marginal_gains(
-            original_seeds, new_seeds_vec, num_trials
-        )
-
-        return [
-            num for num in results
-        ]
-
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef cvector[float] _compute_marginal_gains(
-        self,
-        cvector[unsigned int]& original_seeds,
-        cvector[unsigned int]& new_seeds,
-        unsigned int num_trials
-    ):
-        cdef cdeque[unsigned int] work_deque
-        cdef cset[unsigned int] seen_set
-
-        cdef cvector[float] results
-        results = cvector[float](new_seeds.size()+1, 0.0)
-
-        cdef unsigned int new_seed
-        cdef unsigned int i
-
-        for _ in range(num_trials):
-            work_deque.assign(original_seeds.begin(), original_seeds.end())
-            seen_set.clear()
-            seen_set.insert(original_seeds.begin(), original_seeds.end())
-
-            while work_deque.size() > 0:
-                results[0] += self._compute_payoff(work_deque, self.payoffs)
-                self._advance_model(work_deque, seen_set)
-
-            for i in range(1, new_seeds.size()+1):
-                new_seed = new_seeds[i-1]
-
-                # No marginal gain unless we're activating a new node
-                if seen_set.find(new_seed) == seen_set.end():
-                    work_deque.push_back(new_seed)
-                    seen_set.insert(new_seed)
-
-                    while work_deque.size() > 0:
-                        results[i] += self._compute_payoff(work_deque, self.payoffs)
-                        self._advance_model(work_deque, seen_set)
-
-        for i in range(results.size()):
-            results[i] /= <float>num_trials
-
-        return results
-
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef inline int _activation_succeeds(self, unsigned int edge_idx) except -1 nogil:
-        cdef float activation_prob
-
-        if self.activation_probs is not None:
-            activation_prob = self.activation_probs[edge_idx]
-        else:
-            activation_prob = self.activation_prob
-
-        # NOTE don't need to store random number since only one is drawn for each edge.
-        if self._edge_probabilities is None:
-            if random_standard_uniform(self.bitgen_state) <= activation_prob:
-                return 1
-            return 0
-
-        if self._edge_probabilities[edge_idx] <= activation_prob:
-            return 1
-        return 0
-
-    # Functions that actually advance the model
-    cpdef void advance_until_completion(self):
-        while self.work_deque.size() > 0:
-            self._advance_model(self.work_deque, self.seen_set)
-
-    cpdef void advance_model(self):
-        self._advance_model(self.work_deque, self.seen_set)
-
-    # Internal-only function to advance,
-    # returns an int to allow for exceptions
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef int _advance_model(
-        self,
-        cdeque[unsigned int]& work_deque,
-        cset[unsigned int]& seen_set
-    ) except -1 nogil:
-        cdef unsigned int q = work_deque.size()
+        cdef unsigned int* last_active = cascade.last_active.data()
+        cdef unsigned int* active = cascade.active.data()
+        cdef unsigned int epoch = cascade.epoch
+        cdef size_t num_active = cascade.num_active
+        cdef RandomState rng = random_state[0]
 
         # Working variables
+        cdef double value
         cdef unsigned int node
-        cdef unsigned int range_end
         cdef unsigned int child
+        cdef size_t range_end
+        cdef size_t i
+        cdef size_t j
 
-        for _ in range(q):
-            node = work_deque.front()
-            work_deque.pop_front()
+        if self.activation_probs is not None:
+            activation_probs = &self.activation_probs[0]
+        if self._edge_probabilities is not None:
+            edge_probabilities = &self._edge_probabilities[0]
 
-            range_end = len(self.edges)
-            if node + 1 < len(self.starts):
-                range_end = self.starts[node + 1]
+        for i in range(cascade.newly_active, cascade.num_active):
+            node = active[i]
+            range_end = starts[node + 1] if node < last_node else num_edges
 
-            for i in range(self.starts[node], range_end):
-                if self._activation_succeeds(i) == 0:
+            for j in range(starts[node], range_end):
+                if activation_probs != NULL:
+                    activation_prob = activation_probs[j]
+
+                # NOTE don't need to store random number since only one is drawn for each edge.
+                if edge_probabilities == NULL:
+                    value = random_uniform(&rng)
+                    if value >= activation_prob:
+                        continue
+                elif edge_probabilities[j] > activation_prob:
                     continue
 
-                child = self.edges[i]
+                child = edges[j]
+                if last_active[child] != epoch:
+                    last_active[child] = epoch
+                    active[num_active] = child
+                    num_active += 1
 
-                # Child is _not_ in the seen set
-                if seen_set.find(child) == seen_set.end():
-                    work_deque.push_back(child)
-                    seen_set.insert(child)
+        cascade.newly_active = cascade.num_active
+        cascade.num_active = num_active
+        random_state[0] = rng
 
 
 # LT Model
@@ -316,7 +451,7 @@ cdef class LinearThresholdModel(DiffusionModel):
     def __cinit__(
         self,
         unsigned int[:] starts not None,
-        unsigned int[:] edges not None
+        unsigned int[:] edges not None,
         *,
         float[:] influence = None,
         float[:] payoffs = None,
@@ -327,6 +462,7 @@ cdef class LinearThresholdModel(DiffusionModel):
         self.payoffs = payoffs
 
         self.set_rng(rng)
+        self._init_graph()
 
         cdef unsigned int n = len(self.starts)
         cdef unsigned int m = len(self.edges)
@@ -357,45 +493,23 @@ cdef class LinearThresholdModel(DiffusionModel):
         if self.payoffs is not None:
             assert len(self.starts) == len(self.payoffs)
 
+    cdef Cascade _make_cascade(self):
+        return Cascade(len(self.starts), True)
+
     cpdef void _assign_thresholds(self, float[:] _node_thresholds):
-        # If provided, copy from user code
-        cdef unsigned int n = len(self.starts)
-        assert n == len(_node_thresholds)
+        assert len(self.starts) == len(_node_thresholds)
+        self._set_thresholds(self.cascade, _node_thresholds)
 
-        # Make a copy to avoid destroying memory on resets.
-        for i in range(n):
-            self.thresholds[i] = _node_thresholds[i]
+    cdef void _set_thresholds(self, Cascade cascade, const float[:] node_thresholds) noexcept nogil:
+        cdef NodeThreshold* state
+        cdef size_t i
 
-    cpdef void reset_model(self):
-        # Clear old data structures
-        self.seen_set.clear()
-        self.work_deque.clear()
-        self.buckets.clear()
-        self.thresholds.clear()
-
-        # Reset the work deque
-        if len(self.seed_probs) == 0:
-            self.work_deque.assign(self.original_seeds.begin(), self.original_seeds.end())
-            self.seen_set.insert(self.original_seeds.begin(), self.original_seeds.end())
-        else:
-            for i in range(self.original_seeds.size()):
-                if random_standard_uniform(self.bitgen_state) <= self.seed_probs[i]:
-                    self.work_deque.push_back(self.original_seeds[i])
-                    self.seen_set.insert(self.original_seeds[i])
-
-    def get_newly_activated_nodes(self):
-        for node in self.work_deque:
-            yield node
-
-    def get_activated_nodes(self):
-        for node in self.seen_set:
-            yield node
-
-    def get_num_activated_nodes(self):
-        return self.seen_set.size()
-
-    def compute_payoffs(self):
-        return self._compute_payoff_set(self.seen_set, self.payoffs)
+        for i in range(cascade.thresholds.size()):
+            state = &cascade.thresholds[i]
+            if state.last_used != cascade.epoch:
+                state.last_used = cascade.epoch
+                state.received = 0.0
+            state.threshold = node_thresholds[i]
 
     def compute_marginal_gains(
         self,
@@ -403,173 +517,66 @@ cdef class LinearThresholdModel(DiffusionModel):
         new_seeds,
         num_trials,
         *,
+        num_threads=1,
         _node_thresholds=None
     ):
-        cdef cvector[unsigned int] original_seeds
-        cdef cvector[unsigned int] new_seeds_vec
-        n = len(self.starts)
-
-        new_seeds_set = set(new_seeds)
-
-        if len(new_seeds) != len(new_seeds_set):
-            raise ValueError(
-                "New seeds set must have all unique elements."
-            )
-
-        for seed in seed_set:
-            if not (isinstance(seed, int) and 0 <= seed < n):
-                raise ValueError(
-                    f"Invalid seed node: {seed}. Must be in the range [0, {n-1}]"
-                )
-            elif seed in new_seeds_set:
-                raise ValueError(
-                    f"New seed {seed} should not be contained within the seed set."
-                )
-            original_seeds.push_back(seed)
-
-        for new_seed in new_seeds:
-            if not (isinstance(new_seed, int) and 0 <= new_seed < n):
-                raise ValueError(
-                    f"Invalid new seed {new_seed}. "
-                    f"Must be integer in the range [0, {n-1}]"
-                )
-            new_seeds_vec.push_back(new_seed)
-
-        cdef cvector[float] results = self._compute_marginal_gains(
-            original_seeds, new_seeds_vec, num_trials, _node_thresholds
+        return self._marginal_gains(
+            seed_set, new_seeds, num_trials, num_threads, _node_thresholds
         )
 
-        return [
-            num for num in results
-        ]
+    cdef void _advance(self, Cascade cascade, RandomState* random_state) noexcept nogil:
+        # Copy everything used in the loop, so that the compiler does not need to assume
+        # that writing to the arrays below could change it.
+        cdef const unsigned int* starts = &self.starts[0]
+        cdef const unsigned int* edges = &self.edges[0]
+        cdef const float* influence = &self.influence[0]
+        cdef size_t last_node = self.starts.shape[0] - 1
+        cdef size_t num_edges = self.edges.shape[0]
 
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef cvector[float] _compute_marginal_gains(
-        self,
-        cvector[unsigned int]& original_seeds,
-        cvector[unsigned int]& new_seeds,
-        unsigned int num_trials,
-        float[:] _node_thresholds
-    ):
-        cdef cdeque[unsigned int] work_deque
-        cdef cset[unsigned int] seen_set
-        cdef cmap[unsigned int, float] thresholds
-        cdef cmap[unsigned int, float] buckets
-
-        cdef cvector[float] results
-        results = cvector[float](new_seeds.size()+1, 0.0)
-
-        cdef unsigned int n = len(self.starts)
-        cdef unsigned int new_seed
-        cdef unsigned int i
-
-        # Copy initial thresholds if provided
-        if _node_thresholds is not None:
-            assert n == len(_node_thresholds)
-
-            # Make a copy to avoid destroying memory on resets.
-            for i in range(n):
-                thresholds[i] = _node_thresholds[i]
-
-        for _ in range(num_trials):
-            work_deque.assign(original_seeds.begin(), original_seeds.end())
-            seen_set.clear()
-            seen_set.insert(original_seeds.begin(), original_seeds.end())
-            buckets.clear()
-
-            while work_deque.size() > 0:
-                results[0] += self._compute_payoff(work_deque, self.payoffs)
-                self._advance_model(work_deque, seen_set, thresholds, buckets)
-
-            for i in range(1, new_seeds.size()+1):
-                new_seed = new_seeds[i-1]
-
-                # No marginal gain unless we're activating a new node
-                if seen_set.find(new_seed) == seen_set.end():
-                    work_deque.push_back(new_seed)
-                    seen_set.insert(new_seed)
-
-                    while work_deque.size() > 0:
-                        results[i] += self._compute_payoff(work_deque, self.payoffs)
-                        self._advance_model(work_deque, seen_set, thresholds, buckets)
-
-            # Clear thresholds at the end to allow seeding.
-            thresholds.clear()
-
-        for i in range(results.size()):
-            results[i] /= <float>num_trials
-
-        return results
-
-    # Functions that actually advance the model
-    cpdef void advance_until_completion(self):
-        while self.work_deque.size() > 0:
-            self._advance_model(
-                self.work_deque, self.seen_set, self.thresholds, self.buckets
-            )
-
-    cpdef void advance_model(self):
-        self._advance_model(
-            self.work_deque, self.seen_set, self.thresholds, self.buckets
-        )
-
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef int _advance_model(
-        self,
-        cdeque[unsigned int]& work_deque,
-        cset[unsigned int]& seen_set,
-        cmap[unsigned int, float]& thresholds,
-        cmap[unsigned int, float]& buckets,
-    ) except -1 nogil:
-
-        # Internal-only function to advance,
-        # returns an int to allow for exceptions
-
-        cdef unsigned int q = work_deque.size()
+        cdef unsigned int* last_active = cascade.last_active.data()
+        cdef unsigned int* active = cascade.active.data()
+        cdef NodeThreshold* thresholds = cascade.thresholds.data()
+        cdef unsigned int epoch = cascade.epoch
+        cdef size_t num_active = cascade.num_active
+        cdef RandomState rng = random_state[0]
 
         # Working variables
+        cdef NodeThreshold* state
         cdef unsigned int node
-        cdef unsigned int range_end
         cdef unsigned int child
-        cdef unsigned int edge_idx
-        cdef float threshold
+        cdef size_t range_end
+        cdef size_t i
+        cdef size_t j
 
-        for _ in range(q):
-            node = work_deque.front()
-            work_deque.pop_front()
+        for i in range(cascade.newly_active, cascade.num_active):
+            node = active[i]
+            range_end = starts[node + 1] if node < last_node else num_edges
 
-            range_end = len(self.edges)
-            if node + 1 < len(self.starts):
-                range_end = self.starts[node + 1]
+            # Each edge is traversed only _once_
+            for j in range(starts[node], range_end):
+                child = edges[j]
 
-            for edge_idx in range(self.starts[node], range_end):
-                child = self.edges[edge_idx]
+                if last_active[child] == epoch:
+                    continue
 
-                # Child has _not_ been activated yet
-                if seen_set.find(child) == seen_set.end():
-                    child = self.edges[edge_idx]
+                # Lazy evaluation of thresholds
+                state = &thresholds[child]
+                if state.last_used != epoch:
+                    state.last_used = epoch
+                    state.received = 0.0
+                    # Nodes without any influence can't activate, so exclude zero.
+                    state.threshold = 1.0 - random_uniform(&rng)
 
-                    # Lazy evaluation for buckets and thresholds
-                    if buckets.count(child) == 0:
-                        buckets[child] = 0.0
-                    if thresholds.count(child) == 0:
-                        thresholds[child] = random_standard_uniform(self.bitgen_state)
-                        while thresholds[child] == 0.0:
-                            thresholds[child] = random_standard_uniform(
-                                self.bitgen_state
-                            )
+                state.received += influence[j]
 
-                    threshold = thresholds[child]
-                    # Function is written so that each edge is traversed _once_
-                    assert buckets[child] < threshold
+                # Skip if we don't have enough influence yet.
+                if state.received < state.threshold:
+                    continue
 
-                    buckets[child] += self.influence[edge_idx]
+                last_active[child] = epoch
+                active[num_active] = child
+                num_active += 1
 
-                    # Skip if we don't have enough influence yet.
-                    if buckets[child] < threshold:
-                        continue
-
-                    work_deque.push_back(child)
-                    seen_set.insert(child)
+        cascade.newly_active = cascade.num_active
+        cascade.num_active = num_active
+        random_state[0] = rng

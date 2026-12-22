@@ -1,8 +1,39 @@
-from libcpp.deque cimport deque as cdeque
-from libcpp.unordered_set cimport unordered_set as cset
-from libcpp.unordered_map cimport unordered_map as cmap
+from libc.stdint cimport uint64_t
 from libcpp.vector cimport vector as cvector
-cimport numpy.random as npr
+
+
+cdef struct RandomState:
+    # State of the xoshiro256++ generator
+    uint64_t[4] s
+
+
+cdef struct NodeThreshold:
+    # Only valid if last_used is the current epoch of the cascade
+    unsigned int last_used
+    float threshold
+    float received
+
+
+cdef class Cascade:
+    # State of a single diffusion process. This is reused between processes, since
+    # starting a new one only requires incrementing the epoch.
+
+    # A node is active if its entry is equal to the current epoch.
+    cdef cvector[unsigned int] last_active
+    cdef unsigned int epoch
+
+    # Active nodes in the order they were activated. The nodes that were activated
+    # in the last step are the ones starting at the index newly_active.
+    cdef cvector[unsigned int] active
+    cdef size_t num_active
+    cdef size_t newly_active
+
+    # Only used by the linear threshold model
+    cdef cvector[NodeThreshold] thresholds
+
+    cdef void start(self) noexcept nogil
+    cdef void activate(self, unsigned int node) noexcept nogil
+
 
 cdef class DiffusionModel:
     # Core model parameters
@@ -14,23 +45,38 @@ cdef class DiffusionModel:
     cdef cvector[unsigned int] original_seeds
     cdef cvector[float] seed_probs
 
-    cdef object _rng
-    cdef npr.bitgen_t* bitgen_state
+    cdef RandomState random_state
+
+    # State of the process that is advanced by the user
+    cdef Cascade cascade
+
+    # Unused cascades, kept to avoid allocating memory in every function call
+    cdef list _spare_cascades
 
     cpdef void advance_model(self)
     cpdef void reset_model(self)
     cpdef void advance_until_completion(self)
-    cdef float _compute_payoff_set(
-        self,
-        cset[unsigned int]& activated_nodes,
-        float[:] payoffs,
-    )
 
-    cdef float _compute_payoff(
+    cdef Cascade _make_cascade(self)
+
+    cdef void _advance(self, Cascade cascade, RandomState* random_state) noexcept nogil
+
+    cdef void _set_thresholds(self, Cascade cascade, const float[:] node_thresholds) noexcept nogil
+
+    cdef double _sum_payoffs(self, Cascade cascade, size_t first) noexcept nogil
+
+    cdef void _run_trials(
         self,
-        cdeque[unsigned int]& activated_nodes,
-        float[:] payoffs,
-    )
+        Cascade cascade,
+        const cvector[unsigned int]& seeds,
+        const cvector[unsigned int]& new_seeds,
+        uint64_t random_seed,
+        uint64_t first_trial,
+        uint64_t last_trial,
+        const float[:] node_thresholds,
+        cvector[double]& totals,
+    ) noexcept nogil
+
 
 cdef class IndependentCascadeModel(DiffusionModel):
     # Setting the activation threshold uniformly or non-uniformly
@@ -40,49 +86,9 @@ cdef class IndependentCascadeModel(DiffusionModel):
     # Mostly for testing
     cdef readonly float[:] _edge_probabilities
 
-    # Model simulation data structures
-    cdef cdeque[unsigned int] work_deque
-    cdef cset[unsigned int] seen_set
-
-    cdef int _activation_succeeds(self, unsigned int edge_idx) except -1 nogil
-
-    cdef int _advance_model(
-        self,
-        cdeque[unsigned int]& work_deque,
-        cset[unsigned int]& seen_set
-    ) except -1 nogil
-
-    cdef cvector[float] _compute_marginal_gains(
-        self,
-        cvector[unsigned int]& original_seeds,
-        cvector[unsigned int]& new_seeds,
-        unsigned int num_trials
-    )
 
 cdef class LinearThresholdModel(DiffusionModel):
     cdef readonly float[:] influence
 
-    # Model simulation data structures
-    cdef cdeque[unsigned int] work_deque
-    cdef cset[unsigned int] seen_set
-    cdef cmap[unsigned int, float] thresholds
-    cdef cmap[unsigned int, float] buckets
-
     # Mostly for testing
     cpdef void _assign_thresholds(self, float[:] _node_thresholds)
-
-    cdef int _advance_model(
-        self,
-        cdeque[unsigned int]& work_deque,
-        cset[unsigned int]& seen_set,
-        cmap[unsigned int, float]& thresholds,
-        cmap[unsigned int, float]& buckets,
-    ) except -1 nogil
-
-    cdef cvector[float] _compute_marginal_gains(
-        self,
-        cvector[unsigned int]& original_seeds,
-        cvector[unsigned int]& new_seeds,
-        unsigned int num_trials,
-        float[:] _node_thresholds
-    )

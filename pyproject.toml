@@ -1,6 +1,6 @@
 [project]
 name = "cynetdiff"
-version = "0.1.18" # TODO switch to dynamic versioning
+version = "0.2.0" # TODO switch to dynamic versioning
 description = "A fast network diffusion library"
 authors = [{ name = "Eliot W. Robson", email = "eliot.robson24@gmail.com" }]
 license = "MIT"
