@@ -1,9 +1,16 @@
 import array
 
 import networkx as nx
+import numpy as np
 import pytest
 
-from cynetdiff.utils import check_csr_arrays, edgelist_to_csr_arrays
+from cynetdiff.utils import (
+    check_csr_arrays,
+    edgelist_to_csr_arrays,
+    networkx_to_lt_model,
+    set_activation_random_sample,
+    set_activation_uniformly_random,
+)
 
 
 def test_edge_list_to_csr_array() -> None:
@@ -80,3 +87,28 @@ def test_check_csr_array(starts: list[int], edges: list[int]) -> None:
     typecode = "I"
     with pytest.raises(ValueError):
         check_csr_arrays(array.array(typecode, starts), array.array(typecode, edges))
+
+
+@pytest.mark.parametrize("directed", [True, False])
+def test_random_activation_probabilities(directed: bool) -> None:
+    # Results for a fixed seed should not change between versions.
+    graph = nx.gnm_random_graph(50, 200, directed=directed, seed=1)
+
+    set_activation_uniformly_random(graph, range_start=0.1, range_end=0.7, rng=3)
+    rng = np.random.default_rng(3)
+    for _, _, prob in graph.edges(data="activation_prob"):
+        assert prob == rng.uniform(0.1, 0.7)
+
+    weights = frozenset([0.1, 0.01, 0.001])
+    set_activation_random_sample(graph, weights, rng=3)
+    rng = np.random.default_rng(3)
+    for _, _, prob in graph.edges(data="activation_prob"):
+        assert prob == rng.choice(tuple(weights))
+
+
+def test_default_influence() -> None:
+    graph = nx.gnm_random_graph(50, 200, directed=True, seed=1)
+    model, node_mapping = networkx_to_lt_model(graph)
+    in_degrees = {node_mapping[node]: degree for node, degree in graph.in_degree()}
+    edges, influence = model.edges, model.influence  # type: ignore[attr-defined]
+    assert list(influence) == pytest.approx([1 / in_degrees[node] for node in edges])

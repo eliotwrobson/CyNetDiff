@@ -59,8 +59,11 @@ def set_activation_uniformly_random(
 
     rng = np.random.default_rng(rng)
 
-    for _, _, edge_data in graph.edges(data=True):
-        edge_data["activation_prob"] = rng.uniform(range_start, range_end)
+    # Much faster than drawing a separate number for each edge, with the same result.
+    probs = rng.uniform(range_start, range_end, graph.number_of_edges()).tolist()
+
+    for (_, _, edge_data), prob in zip(graph.edges(data=True), probs, strict=True):
+        edge_data["activation_prob"] = prob
 
 
 def set_activation_weighted_cascade(graph: nx.DiGraph) -> None:
@@ -118,8 +121,11 @@ def set_activation_random_sample(
     weights = tuple(weight_set)
     rng = np.random.default_rng(rng)
 
-    for _, _, edge_data in graph.edges(data=True):
-        edge_data["activation_prob"] = rng.choice(weights)
+    # Much faster than drawing a separate number for each edge, with the same result.
+    indices = rng.integers(len(weights), size=graph.number_of_edges()).tolist()
+
+    for (_, _, edge_data), index in zip(graph.edges(data=True), indices, strict=True):
+        edge_data["activation_prob"] = weights[index]
 
 
 def networkx_to_ic_model(

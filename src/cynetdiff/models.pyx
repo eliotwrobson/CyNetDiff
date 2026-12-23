@@ -514,6 +514,7 @@ cdef class LinearThresholdModel(DiffusionModel):
         cdef unsigned int n = len(self.starts)
         cdef unsigned int m = len(self.edges)
         cdef cvector[unsigned int] in_degrees
+        cdef unsigned int i
 
         # Setting the influence sent across each edge
         if influence is not None:
@@ -525,16 +526,13 @@ cdef class LinearThresholdModel(DiffusionModel):
             in_degrees.resize(n)
             fill(in_degrees.begin(), in_degrees.end(), 0)
 
-            for out_node in self.edges:
-                in_degrees[out_node] += 1
+            for i in range(m):
+                in_degrees[self.edges[i]] += 1
 
-            influence_arr = array.array("f")
-            influence_arr.extend(
-                1.0 / in_degrees[out_node]
-                for out_node in self.edges
-            )
+            self.influence = array.clone(array.array("f"), m, zero=False)
 
-            self.influence = influence_arr
+            for i in range(m):
+                self.influence[i] = 1.0 / in_degrees[self.edges[i]]
 
         # Verify payoffs
         if self.payoffs is not None:
