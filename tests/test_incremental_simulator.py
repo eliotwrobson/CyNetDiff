@@ -3,6 +3,8 @@ Tests of the simulator that keeps the state of its trials.
 """
 
 import array
+import itertools
+import math
 
 import networkx as nx
 import numpy as np
@@ -66,6 +68,42 @@ def test_exact_probabilities() -> None:
     assert simulator.compute_gains([1, 2]) == pytest.approx([0.75, 0.75], abs=0.01)
     # A failed attempt to activate node 1 must not be repeated.
     assert simulator.influence == pytest.approx(1.75, abs=0.01)
+
+
+@pytest.mark.parametrize("graph_seed", range(4))
+def test_exact_distribution(graph_seed: int) -> None:
+    # Compare the active nodes to their exact distribution, from all outcomes of the edges.
+    rng = np.random.default_rng(graph_seed)
+    graph = nx.gnm_random_graph(7, 10, directed=True, seed=graph_seed)
+    edges = sorted(graph.edges)
+    probs = rng.choice([0.25, 0.5, 0.75], size=len(edges)).tolist()
+    seeds = rng.permutation(7)[:3].tolist()
+
+    expected = [0.0] * 2**7
+    for outcome in itertools.product([True, False], repeat=len(edges)):
+        live_graph = nx.empty_graph(7, create_using=nx.DiGraph)
+        live_graph.add_edges_from(itertools.compress(edges, outcome))
+        active = set(seeds).union(*(nx.descendants(live_graph, seed) for seed in seeds))
+        expected[sum(2**node for node in active)] += math.prod(
+            prob if success else 1 - prob for prob, success in zip(probs, outcome, strict=True)
+        )
+
+    # With these payoffs, the influence in a single trial encodes the set of active nodes.
+    nx.set_edge_attributes(graph, dict(zip(edges, probs, strict=True)), "activation_prob")
+    nx.set_node_attributes(graph, {node: 2.0**node for node in graph}, "payoff")
+    model, _ = networkx_to_ic_model(graph, rng=graph_seed)
+
+    num_samples = 20_000
+    actual = [0.0] * 2**7
+    for _ in range(num_samples):
+        simulator = IncrementalSimulator(model, 1)
+        for i, seed in enumerate(seeds):
+            simulator.compute_gains(seeds[i:])  # Should not affect the result
+            simulator.add_seed(seed)
+        actual[int(simulator.influence)] += 1 / num_samples
+
+    # Retrying failed edges when adding a seed would lead to a much larger difference.
+    assert sum(abs(a - b) for a, b in zip(actual, expected, strict=True)) / 2 < 0.02
 
 
 def test_threads_do_not_change_results() -> None:
