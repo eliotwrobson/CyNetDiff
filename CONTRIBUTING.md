@@ -51,6 +51,12 @@ pdm run mkdocs serve
 
 The documentation site is published automatically with each release.
 
+### Releasing a new version
+
+The version number is determined by the latest git tag, so it does not need to be changed in any file. To release a
+version, publish a GitHub release for a commit on `main` with a new tag such as `v1.2.3`. The package is then
+published to PyPI automatically.
+
 ### Using PDM
 
 This project is developed using [PDM](https://pdm-project.org). It is strongly recommended for local development.

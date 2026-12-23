@@ -16,6 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The version is determined by the latest tag
+          fetch-depth: 0
 
       - name: Build SDist
         run: pipx run build --sdist
@@ -36,6 +39,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The version is determined by the latest tag
+          fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v6
 
@@ -57,6 +63,18 @@ jobs:
           pattern: cibw-*
           path: dist
           merge-multiple: true
+
+      - name: Check that all versions match the tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          ls dist
+          for file in dist/*; do
+            case "$(basename "$file")" in
+              "cynetdiff-${TAG#v}.tar.gz" | "cynetdiff-${TAG#v}-"*.whl) ;;
+              *) echo "$file does not have version ${TAG#v}"; exit 1 ;;
+            esac
+          done
 
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:

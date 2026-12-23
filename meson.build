@@ -1,4 +1,5 @@
 project('cynetdiff', 'cython', 'c',
+  version : run_command('tools/version.py', check : true).stdout().strip(),
   meson_version : '>= 1.1',
   default_options : ['warning_level=3']
 )

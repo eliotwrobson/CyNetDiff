@@ -1,6 +1,6 @@
 [project]
 name = "cynetdiff"
-version = "0.4.0" # TODO switch to dynamic versioning
+dynamic = ["version"] # From the latest git tag, see tools/version.py
 description = "A fast network diffusion library"
 authors = [{ name = "Eliot W. Robson", email = "eliot.robson24@gmail.com" }]
 license = "MIT"
