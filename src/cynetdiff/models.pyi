@@ -115,10 +115,10 @@ class DiffusionModel:
         Parameters
         ----------
         seeds : Iterable[int]
-            Seeds to set as initially active.
+            Seeds to set as initially active. NumPy arrays are much faster for many seeds.
 
         seed_probs : Optional[Iterable[float]]
-            Activation probabilities for each seed node.
+            Activation probabilities for each seed node. Can also be a NumPy array.
             Entries must be in the range [0.0, 1.0]. Length must be equal to seeds.
             If not set, seeds are always active.
 
@@ -132,6 +132,52 @@ class DiffusionModel:
         >>> model.set_seeds([0, 1, 2])
         >>> set(model.get_activated_nodes())
         {0, 1, 2}
+        """
+
+    def compute_influence(
+        self,
+        seeds: t.Iterable[int],
+        num_trials: int,
+        *,
+        seed_probs: t.Optional[t.Iterable[float]] = None,
+        num_threads: int = 1,
+    ) -> float:
+        """
+        Computes the average influence of the given seeds, which can be active with some
+        probability only. This is much faster than a loop that advances the model, and does
+        not change the seeds or activated nodes of the model. Uses payoffs if set, otherwise
+        the number of activated nodes.
+
+        Parameters
+        ----------
+        seeds : Iterable[int]
+            The seeds. Can be empty. NumPy arrays are much faster for many seeds.
+        num_trials : int
+            Number of randomized trials to run. Must be at least 1.
+        seed_probs : Optional[Iterable[float]]
+            Activation probabilities for each seed node, which are independent of each other.
+            Entries must be in the range [0.0, 1.0]. Length must be equal to seeds.
+            If not set, seeds are always active.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
+
+        Returns
+        ----------
+        float
+            The average influence.
+
+        Raises
+        ------
+        ValueError
+            If a seed is not in the graph, or an activation probability is invalid.
+
+        Examples
+        ----------
+        >>> model.compute_influence([0, 1, 2], 100)
+        3.0
+        >>> model.compute_influence([0, 1, 2], 100, seed_probs=[1.0, 1.0, 0.0])
+        2.0
         """
 
     def get_num_activated_nodes(self) -> int:
@@ -534,4 +580,96 @@ class IncrementalSimulator:
         >>> gain = simulator.add_seed(3)
         >>> simulator.seeds
         [3]
+        """
+
+class ReverseReachableSets:
+    """
+    Estimates the influence of seeds that are active with given probabilities, using a fixed
+    collection of random reverse reachable sets. Each of them contains the nodes that would
+    activate a random node.
+
+    The sets do not depend on the seeds, so the same collection can be used for any number of
+    different seed probabilities. This is much faster than separate simulations. Differences
+    between these estimates are also more accurate, as they share the same random numbers.
+    Seeds that were chosen using a collection should be evaluated using a different one, since
+    the estimate of their influence is too large otherwise.
+
+    Only supports the Independent Cascade model. Uses the random number generator of the model.
+    Needs four bytes of memory for each node in each set.
+
+    Parameters
+    ----------
+    model : IndependentCascadeModel
+        The model to use. If payoffs are set, they must not be negative.
+    num_sets : int
+        Number of sets to sample. Must be at least 1.
+    num_threads : int, optional
+        Number of threads used to sample the sets. Defaults to 1. Does not affect the sets.
+
+    Examples
+    ----------
+    >>> rr_sets = ReverseReachableSets(model, 100_000)
+    >>> seed_probs = np.full(num_nodes, 0.1)
+    >>> rr_sets.compute_influence(seed_probs)
+    25.31
+    >>> best_node = rr_sets.compute_gains(seed_probs).argmax()
+    """
+
+    def __init__(self, model: IndependentCascadeModel, num_sets: int, *, num_threads: int = 1) -> None: ...
+    @property
+    def num_sets(self) -> int:
+        """The number of sets."""
+
+    @property
+    def total_size(self) -> int:
+        """The total number of nodes in all sets."""
+
+    def compute_influence(self, seed_probs: t.Iterable[float], *, num_threads: int = 1) -> float:
+        """
+        Estimates the influence if every node is a seed with the given probability,
+        independently of each other. Computed using payoffs if set, otherwise the number of
+        activated nodes is used.
+
+        Parameters
+        ----------
+        seed_probs : Iterable[float]
+            The probability of each node in the graph, in order. NumPy arrays are much faster.
+        num_threads : int, optional
+            Number of threads to use. Defaults to 1. Results are the same up to rounding.
+
+        Returns
+        ----------
+        float
+            The estimated influence.
+
+        Raises
+        ------
+        ValueError
+            If a probability is invalid, or their number is not the number of nodes.
+        """
+
+    def compute_gains(self, seed_probs: t.Iterable[float], *, num_threads: int = 1) -> np.ndarray:
+        """
+        Estimates the difference in influence between each node always being a seed, and never
+        being a seed. All other nodes are seeds with the given probabilities.
+
+        The influence is linear in the probability of a single node, so this is also the
+        partial derivative of the influence with respect to that probability.
+
+        Parameters
+        ----------
+        seed_probs : Iterable[float]
+            The probability of each node in the graph, in order. NumPy arrays are much faster.
+        num_threads : int, optional
+            Number of threads to use. Defaults to 1. Results are the same up to rounding.
+
+        Returns
+        ----------
+        np.ndarray
+            The estimated gain of each node, in order.
+
+        Raises
+        ------
+        ValueError
+            If a probability is invalid, or their number is not the number of nodes.
         """

@@ -165,3 +165,28 @@ num_seeds = 20
 # Get best seed set returned by the algorithm
 celf_lt_seeds, lt_spreads = celf(celf_lt_model, n, num_seeds)
 ```
+
+## Seeds With Activation Probabilities
+
+In some problems, seeds are only active with a certain probability, for example because they are offered a discount.
+The `ReverseReachableSets` class estimates the influence for any such probabilities. Its samples do not depend on
+the seeds, so they only need to be generated once:
+
+```python
+import numpy as np
+
+from cynetdiff.models import ReverseReachableSets
+
+rr_sets = ReverseReachableSets(celf_ic_model, 100_000, num_threads=4)
+
+# Every node is active with probability 0.1
+seed_probs = np.full(n, 0.1)
+influence = rr_sets.compute_influence(seed_probs)
+
+# The best node to activate with certainty, taking the other active nodes into account
+gains = (1.0 - seed_probs) * rr_sets.compute_gains(seed_probs)
+best_node = gains.argmax()
+```
+
+To evaluate seeds that were selected in this way, use a new collection or `compute_influence` of the model. The
+estimate from the same collection is too large, since the seeds were chosen to maximize it.

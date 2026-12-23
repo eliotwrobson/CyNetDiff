@@ -88,6 +88,16 @@ cdef class DiffusionModel:
         cvector[double]& totals,
     ) noexcept nogil
 
+    cdef double _run_influence_trials(
+        self,
+        Cascade cascade,
+        const unsigned int[::1] seeds,
+        const double[::1] seed_probs,
+        uint64_t random_seed,
+        uint64_t first_trial,
+        uint64_t last_trial,
+    ) noexcept nogil
+
 
 cdef class IndependentCascadeModel(DiffusionModel):
     # Setting the activation threshold uniformly or non-uniformly
@@ -125,3 +135,15 @@ cdef class IncrementalSimulator:
         bint keep,
         cvector[double]& totals,
     ) noexcept nogil
+
+
+cdef class ReverseReachableSets:
+    cdef readonly size_t num_sets
+    cdef size_t num_nodes
+
+    # The nodes of set i are at positions offsets[i] to offsets[i + 1]. Every array in the
+    # list has the sets of one thread, which are numbered starting from zero.
+    cdef list _parts
+
+    # Average payoff of all nodes, or one if there are no payoffs
+    cdef double mean_payoff

@@ -74,12 +74,22 @@ for _ in range(n_sim):
 avg = total / n_sim
 ```
 
+If only the average is needed, this does the same and can use several threads:
+
+```python
+avg = model.compute_influence(seeds, n_sim, num_threads=4)
+```
+
 ### Advanced Usage
 See the [documentation](https://eliotwrobson.github.io/CyNetDiff/examples/activated/).
 
 For influence maximization, the `IncrementalSimulator` class computes the marginal gains of new seeds
 without simulating the previous seeds again. See the
 [influence maximization example](https://eliotwrobson.github.io/CyNetDiff/examples/celf/#avoiding-repeated-simulations).
+
+If seeds are only active with some probability, the `ReverseReachableSets` class estimates the influence
+for many different probabilities using the same random samples. See the
+[example](https://eliotwrobson.github.io/CyNetDiff/examples/celf/#seeds-with-activation-probabilities).
 
 ## Citation
 

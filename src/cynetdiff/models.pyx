@@ -127,6 +127,65 @@ cdef class Cascade:
             self.thresholds[change.node].received = change.received
 
 
+def _parse_nodes(nodes, size_t n, str name):
+    # Returns an array of nodes, after checking that all of them are in the graph.
+    if isinstance(nodes, np.ndarray):
+        if nodes.ndim != 1 or not np.issubdtype(nodes.dtype, np.integer):
+            raise ValueError(f"Invalid {name}s. Arrays must be one-dimensional and contain integers.")
+        # Checking the smallest and largest value is much faster than a loop.
+        invalid = [node for node in (nodes.min(), nodes.max()) if not 0 <= node < n] if nodes.size else []
+    else:
+        nodes = list(nodes)
+        invalid = [node for node in nodes if not (isinstance(node, int) and 0 <= node < n)]
+
+    if invalid:
+        raise ValueError(f"Invalid {name}: {invalid[0]}. Must be in the range [0, {n-1}]")
+
+    return np.array(nodes, dtype=np.uintc)
+
+
+def _parse_probs(probs):
+    # Returns an array of probabilities, after checking that all of them are valid.
+    if isinstance(probs, np.ndarray):
+        if probs.ndim != 1 or not np.issubdtype(probs.dtype, np.floating):
+            raise ValueError("Invalid activation probabilities. Arrays must be one-dimensional and contain floats.")
+        # The condition is written such that NaN is invalid.
+        invalid = probs[~((probs >= 0.0) & (probs <= 1.0))]
+    else:
+        probs = list(probs)
+        invalid = [prob for prob in probs if not (isinstance(prob, float) and 0.0 <= prob <= 1.0)]
+
+    if len(invalid) > 0:
+        raise ValueError(f"Invalid activation probability: {invalid[0]}. Must be in the range [0.0, 1.0]")
+
+    return np.array(probs, dtype=np.float64)
+
+
+def _parse_seeds(seeds, seed_probs, size_t n):
+    seeds = _parse_nodes(seeds, n, "seed node")
+
+    if seed_probs is not None:
+        seed_probs = _parse_probs(seed_probs)
+        if len(seeds) != len(seed_probs):
+            raise ValueError("Activation probabilities must be provided for each seed node.")
+
+    return seeds, seed_probs
+
+
+def _run_in_threads(function, size_t num_items, num_threads):
+    # Calls function(first, last) for ranges that cover all items, and returns the results.
+    if num_threads < 1:
+        raise ValueError(f"Invalid number of threads: {num_threads}. Must be at least 1.")
+
+    num_threads = min(num_threads, num_items)
+    if num_threads <= 1:
+        return [function(0, num_items)]
+
+    bounds = [num_items * i // num_threads for i in range(num_threads + 1)]
+    with ThreadPoolExecutor(num_threads) as executor:
+        return list(executor.map(function, bounds[:-1], bounds[1:]))
+
+
 # First, the DiffusionModel base class
 cdef class DiffusionModel:
     def set_rng(self, rng = None):
@@ -185,33 +244,89 @@ cdef class DiffusionModel:
         self.cascade = self._make_cascade()
 
     def set_seeds(self, seeds, seed_probs=None):
+        cdef const unsigned int[::1] seeds_view
+        cdef const double[::1] probs_view
+        cdef size_t i
+
+        seeds, seed_probs = _parse_seeds(seeds, seed_probs, len(self.starts))
+        seeds_view = seeds
+
         self.original_seeds.clear()
         self.seed_probs.clear()
 
-        n = len(self.starts)
-
-        for seed in seeds:
-            if not (isinstance(seed, int) and 0 <= seed < n):
-                raise ValueError(
-                    f"Invalid seed node: {seed}. Must be in the range [0, {n-1}]"
-                )
-            self.original_seeds.push_back(seed)
+        for i in range(seeds_view.shape[0]):
+            self.original_seeds.push_back(seeds_view[i])
 
         if seed_probs is not None:
-            for prob in seed_probs:
-                if not (isinstance(prob, float) and 0.0 <= prob <= 1.0):
-                    raise ValueError(
-                        f"Invalid activation probability: {prob}. "
-                        "Must be in the range [0.0, 1.0]"
-                    )
-                self.seed_probs.push_back(prob)
-
-        if self.seed_probs.size() > 0 and self.seed_probs.size() != self.original_seeds.size():
-            raise ValueError(
-                "Activation probabilities must be provided for each seed node."
-            )
+            probs_view = seed_probs
+            for i in range(probs_view.shape[0]):
+                self.seed_probs.push_back(probs_view[i])
 
         self.reset_model()
+
+    def compute_influence(self, seeds, num_trials, *, seed_probs=None, num_threads=1):
+        if num_trials < 1:
+            raise ValueError(f"Invalid number of trials: {num_trials}. Must be at least 1.")
+
+        seeds, seed_probs = _parse_seeds(seeds, seed_probs, len(self.starts))
+        random_seed = next_random(&self.random_state)
+
+        def compute_total(first_trial, last_trial):
+            return self._compute_influence_total(seeds, seed_probs, random_seed, first_trial, last_trial)
+
+        return sum(_run_in_threads(compute_total, num_trials, num_threads)) / num_trials
+
+    def _compute_influence_total(self, seeds, seed_probs, random_seed, first_trial, last_trial):
+        cdef const unsigned int[::1] seeds_view = seeds
+        cdef const double[::1] probs_view = seed_probs
+        cdef uint64_t seed = random_seed
+        cdef uint64_t first = first_trial
+        cdef uint64_t last = last_trial
+        cdef Cascade cascade
+        cdef double total
+
+        # Several threads can use the same model, so each needs its own cascade.
+        try:
+            cascade = self._spare_cascades.pop()
+        except IndexError:
+            cascade = self._make_cascade()
+
+        with nogil:
+            total = self._run_influence_trials(cascade, seeds_view, probs_view, seed, first, last)
+
+        self._spare_cascades.append(cascade)
+
+        return total
+
+    cdef double _run_influence_trials(
+        self,
+        Cascade cascade,
+        const unsigned int[::1] seeds,
+        const double[::1] seed_probs,
+        uint64_t random_seed,
+        uint64_t first_trial,
+        uint64_t last_trial,
+    ) noexcept nogil:
+        cdef RandomState random_state
+        cdef double total = 0.0
+        cdef uint64_t trial
+        cdef size_t i
+
+        for trial in range(first_trial, last_trial):
+            # The results do not depend on how the trials are distributed over threads.
+            random_state = make_random_state(random_seed, trial)
+            cascade.start()
+
+            for i in range(<size_t>seeds.shape[0]):
+                if seed_probs is None or random_uniform(&random_state) < seed_probs[i]:
+                    cascade.activate(seeds[i])
+
+            while cascade.newly_active < cascade.num_active:
+                self._advance(cascade, &random_state)
+
+            total += self._sum_payoffs(cascade, 0)
+
+        return total
 
     cpdef void reset_model(self):
         cdef size_t i
@@ -811,3 +926,231 @@ cdef class IncrementalSimulator:
                 if not keep:
                     for j in range(queue.size()):
                         clear_bit(active, queue[j])
+
+
+cdef class ReverseReachableSets:
+    def __cinit__(self, IndependentCascadeModel model not None, num_sets, *, num_threads=1):
+        if num_sets < 1:
+            raise ValueError(f"Invalid number of sets: {num_sets}. Must be at least 1.")
+        if model._edge_probabilities is not None:
+            raise ValueError("Models with fixed edge success probabilities are not supported.")
+        if len(model.starts) == 0:
+            raise ValueError("The graph must have at least one node.")
+
+        self.num_nodes = len(model.starts)
+        self.num_sets = num_sets
+        self.mean_payoff = 1.0 if model.payoffs is None else np.mean(model.payoffs, dtype=np.float64)
+
+        # Sort the edges by the node they lead to, since they are followed in reverse.
+        starts = np.append(np.asarray(model.starts), np.uintc(len(model.edges))).astype(np.int64)
+        targets = np.asarray(model.edges)
+        order = np.argsort(targets, kind="stable")
+        sources = np.repeat(np.arange(self.num_nodes, dtype=np.uintc), np.diff(starts))[order]
+        in_starts = np.zeros(self.num_nodes + 1, dtype=np.uint64)
+        np.cumsum(np.bincount(targets, minlength=self.num_nodes), out=in_starts[1:], dtype=np.uint64)
+
+        if model.activation_probs is None:
+            probs = np.full(len(sources), model.activation_prob, dtype=np.float32)
+        else:
+            probs = np.asarray(model.activation_probs)[order]
+
+        # Choose the first node of every set with probability proportional to its payoff, so
+        # that all sets have the same weight.
+        cumulative_payoffs = None
+        if model.payoffs is not None:
+            payoffs = np.asarray(model.payoffs, dtype=np.float64)
+            if not (np.all(payoffs >= 0.0) and 0.0 < self.mean_payoff < np.inf):
+                raise ValueError("Payoffs must be finite, not negative, and not all zero.")
+            cumulative_payoffs = np.cumsum(payoffs)
+
+        random_seed = next_random(&model.random_state)
+
+        def sample(first_set, last_set):
+            return self._sample(in_starts, sources, probs, cumulative_payoffs, random_seed, first_set, last_set)
+
+        self._parts = _run_in_threads(sample, num_sets, num_threads)
+
+    @property
+    def total_size(self):
+        return sum(len(nodes) for _, nodes in self._parts)
+
+    def _sample(self, in_starts, sources, probs, cumulative_payoffs, random_seed, first_set, last_set):
+        cdef const uint64_t[::1] starts_view = in_starts
+        cdef const unsigned int[::1] sources_view = sources
+        cdef const float[::1] probs_view = probs
+        cdef const double[::1] payoffs_view = cumulative_payoffs
+        cdef uint64_t seed = random_seed
+        cdef uint64_t first = first_set
+        cdef uint64_t last = last_set
+
+        offsets = np.zeros(last_set - first_set + 1, dtype=np.uint64)
+        cdef uint64_t[::1] offsets_view = offsets
+
+        # Working variables
+        cdef cvector[unsigned int] nodes
+        cdef cvector[uint64_t] last_seen
+        cdef RandomState random_state
+        cdef double value
+        cdef uint64_t i
+        cdef uint64_t j
+        cdef size_t next_index = 0
+        cdef size_t low
+        cdef size_t high
+        cdef size_t middle
+        cdef unsigned int node
+        cdef unsigned int source
+
+        with nogil:
+            last_seen.resize(self.num_nodes, 0)
+
+            for i in range(first, last):
+                # The sets do not depend on the number of threads.
+                random_state = make_random_state(seed, i)
+                value = random_uniform(&random_state)
+
+                if payoffs_view is None:
+                    node = <unsigned int>(value * self.num_nodes)
+                else:
+                    # Find the first node whose cumulative payoff is larger than the value.
+                    value *= payoffs_view[self.num_nodes - 1]
+                    low = 0
+                    high = self.num_nodes - 1
+                    while low < high:
+                        middle = (low + high) // 2
+                        if payoffs_view[middle] > value:
+                            high = middle
+                        else:
+                            low = middle + 1
+                    node = <unsigned int>low
+
+                nodes.push_back(node)
+                last_seen[node] = i + 1
+
+                while next_index < nodes.size():
+                    node = nodes[next_index]
+                    next_index += 1
+
+                    for j in range(starts_view[node], starts_view[node + 1]):
+                        source = sources_view[j]
+                        if last_seen[source] == i + 1:
+                            continue
+                        if random_uniform(&random_state) < probs_view[j]:
+                            last_seen[source] = i + 1
+                            nodes.push_back(source)
+
+                offsets_view[i - first + 1] = nodes.size()
+
+        result = np.empty(nodes.size(), dtype=np.uintc)
+        cdef unsigned int[::1] result_view = result
+        with nogil:
+            for next_index in range(nodes.size()):
+                result_view[next_index] = nodes[next_index]
+
+        return offsets, result
+
+    def _parse_all_probs(self, seed_probs):
+        seed_probs = _parse_probs(seed_probs)
+        if len(seed_probs) != self.num_nodes:
+            raise ValueError("Activation probabilities must be provided for each node.")
+        return seed_probs
+
+    def _map_parts(self, function, num_threads):
+        # Calls function(offsets, nodes, first, last) for ranges that cover all sets.
+        if num_threads < 1:
+            raise ValueError(f"Invalid number of threads: {num_threads}. Must be at least 1.")
+        if num_threads == 1:
+            return [function(*part, 0, len(part[0]) - 1) for part in self._parts]
+
+        # The sets may have been sampled using a different number of threads.
+        tasks = []
+        block = (self.num_sets - 1) // num_threads + 1
+        for part in self._parts:
+            size = len(part[0]) - 1
+            tasks.extend((*part, first, min(first + block, size)) for first in range(0, size, block))
+
+        with ThreadPoolExecutor(num_threads) as executor:
+            return list(executor.map(function, *zip(*tasks, strict=True)))
+
+    def compute_influence(self, seed_probs, *, num_threads=1):
+        seed_probs = self._parse_all_probs(seed_probs)
+
+        def compute_total(offsets, nodes, first, last):
+            return self._compute_influence_total(offsets, nodes, seed_probs, first, last)
+
+        total = sum(self._map_parts(compute_total, num_threads))
+        return total / self.num_sets * self.num_nodes * self.mean_payoff
+
+    def _compute_influence_total(self, offsets, nodes, seed_probs, first_set, last_set):
+        cdef const uint64_t[::1] offsets_view = offsets
+        cdef const unsigned int[::1] nodes_view = nodes
+        cdef const double[::1] probs_view = seed_probs
+        cdef size_t first = first_set
+        cdef size_t last = last_set
+        cdef double total = 0.0
+        cdef double none_active
+        cdef size_t i
+        cdef size_t j
+
+        with nogil:
+            for i in range(first, last):
+                none_active = 1.0
+                for j in range(offsets_view[i], offsets_view[i + 1]):
+                    none_active *= 1.0 - probs_view[nodes_view[j]]
+                total += 1.0 - none_active
+
+        return total
+
+    def compute_gains(self, seed_probs, *, num_threads=1):
+        seed_probs = self._parse_all_probs(seed_probs)
+
+        def compute_totals(offsets, nodes, first, last):
+            return self._compute_gain_totals(offsets, nodes, seed_probs, first, last)
+
+        totals = sum(self._map_parts(compute_totals, num_threads))
+        return totals * (self.num_nodes * self.mean_payoff / self.num_sets)
+
+    def _compute_gain_totals(self, offsets, nodes, seed_probs, first_set, last_set):
+        cdef const uint64_t[::1] offsets_view = offsets
+        cdef const unsigned int[::1] nodes_view = nodes
+        cdef const double[::1] probs_view = seed_probs
+        cdef size_t first = first_set
+        cdef size_t last = last_set
+
+        totals = np.zeros(self.num_nodes, dtype=np.float64)
+        cdef double[::1] totals_view = totals
+
+        # Working variables
+        cdef double none_active
+        cdef double prob
+        cdef size_t num_certain
+        cdef unsigned int certain_node = 0
+        cdef unsigned int node
+        cdef size_t i
+        cdef size_t j
+
+        with nogil:
+            for i in range(first, last):
+                # Probability that no node of the set is active, except for the certain ones
+                none_active = 1.0
+                num_certain = 0
+
+                for j in range(offsets_view[i], offsets_view[i + 1]):
+                    node = nodes_view[j]
+                    prob = probs_view[node]
+                    if prob >= 1.0:
+                        num_certain += 1
+                        certain_node = node
+                        if num_certain > 1:
+                            break
+                    else:
+                        none_active *= 1.0 - prob
+
+                # A node only matters if none of the other nodes in the set are active.
+                if num_certain == 1:
+                    totals_view[certain_node] += none_active
+                elif num_certain == 0:
+                    for j in range(offsets_view[i], offsets_view[i + 1]):
+                        node = nodes_view[j]
+                        totals_view[node] += none_active / (1.0 - probs_view[node])
+
+        return totals
