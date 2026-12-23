@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.10801504.svg)](https://doi.org/10.5281/zenodo.10801504)
 [![SPEC 7 — Seeding pseudo-random number generation](https://img.shields.io/badge/SPEC-7-green?labelColor=%23004811&color=%235CA038)](https://scientific-python.org/specs/spec-0007/)
-[![pyOpenSci Peer-Reviewed](https://pyopensci.org/badges/peer-reviewed.svg)](https://github.com/pyOpenSci/software-review/issues/issue-number)
+[![pyOpenSci Peer-Reviewed](https://pyopensci.org/badges/peer-reviewed.svg)](https://github.com/pyOpenSci/software-submission/issues/175)
 
 - **Documentation**: https://eliotwrobson.github.io/CyNetDiff/
 - **Examples**: https://eliotwrobson.github.io/CyNetDiff/examples/preliminaries/
@@ -24,7 +24,8 @@ or the [preliminaries page in the documentation](https://eliotwrobson.github.io/
 ```sh
 pip install cynetdiff
 ```
-*Note:* The installation includes a build step that requires having a C++ complier installed.
+*Note:* Prebuilt wheels are available for Linux (x86-64) and macOS (Apple silicon). On other platforms,
+the installation includes a build step that requires having a C++ compiler installed.
 
 ### Basic Usage
 We can run models over graphs we define, using pre-defined weighting schemes. Here is a simple
@@ -81,7 +82,7 @@ See the [documentation](https://eliotwrobson.github.io/CyNetDiff/examples/activa
 If you use this code in your research, please use the following citation:
 ```bibtex
 @article{DBLP:journals/pvldb/RobsonRU24,
-  author       = {Eilot W. Robson and
+  author       = {Eliot W. Robson and
                   Dhemath Reddy and
                   Abhishek Kumar Umrawal},
   title        = {CyNetDiff: {A} Python Library for Accelerated Implementation of Network

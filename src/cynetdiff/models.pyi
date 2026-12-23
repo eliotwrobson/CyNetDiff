@@ -30,9 +30,11 @@ class DiffusionModel:
         ----------
         >>> rng_seed = 42
         >>> model.set_rng(rng_seed)
+        >>> model.reset_model()
         >>> model.advance_until_completion()
         >>> old_num = model.get_num_activated_nodes()
         >>> model.set_rng(rng_seed)
+        >>> model.reset_model()
         >>> model.advance_until_completion()
         >>> old_num == model.get_num_activated_nodes()
         True
@@ -160,8 +162,8 @@ class DiffusionModel:
         Examples
         ----------
         >>> model.set_seeds([0, 1, 2])
-        >>> for node in model.get_activated_nodes()
-        ...    print(node)
+        >>> for node in model.get_activated_nodes():
+        ...     print(node)
         0
         1
         2

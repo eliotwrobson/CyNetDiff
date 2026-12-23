@@ -1,6 +1,6 @@
 site_name: CyNetDiff
 site_description: A performance-focused library implementing algorithms for simulating network diffusion processes, written in Cython.
-site_url: https://cynetdiff.site.to.be.created.org
+site_url: https://eliotwrobson.github.io/CyNetDiff/
 repo_url: https://github.com/eliotwrobson/CyNetDiff
 repo_name: cynetdiff
 edit_uri: blob/main/docs/
@@ -35,13 +35,7 @@ theme:
 plugins:
   - search:
       separator: '[\s\-\.]'
-      min_length: 2
-      indexing:
-        "full"
-        # media_type: print
-        # enabled_if_env: ENABLE_PDF_EXPORT
-  - macros:
-      enabled_if_env: ENABLE_PDF_EXPORT
+  - macros
   - mkdocstrings:
       enabled: !ENV [ENABLE_MKDOCSTRINGS, true]
       default_handler: python
@@ -97,7 +91,6 @@ extra:
       name: Package on PyPI
 extra_javascript:
   - javascripts/mathjax.js
-  - https://polyfill.io/v3/polyfill.min.js?features=es6
   - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
 #   - javascripts/extra.js
 copyright: Copyright &copy; 2024 Eliot Robson, Abhishek K. Umrawal

@@ -20,7 +20,7 @@ Please provide any code to reproduce the issue, if possible.
 
 ## New features
 
-If you are requesting a new feature or change or behavior, please describe what
+If you are requesting a new feature or change in behavior, please describe what
 you are looking for, and what implementation would make this feature beneficial
 for your use case.
 
@@ -46,8 +46,11 @@ pdm install -G docs --no-self
 Then, start the local server with the following command:
 
 ```sh
-pdm run mkdocs gh-deploy --force
+pdm run mkdocs serve
 ```
+
+The documentation site is published automatically with each release.
+
 ### Using PDM
 
 This project is developed using [PDM](https://pdm-project.org). It is strongly recommended for local development.

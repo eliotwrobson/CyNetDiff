@@ -41,10 +41,10 @@ Note that at time step zero, this yields the same elements as `seed_set`.
 
 A generator for all activated nodes (not just ones in the latest time step) can be obtained by:
 ```python
-model.get_newly_activated_nodes()
+model.get_activated_nodes()
 ```
 
-Finally, to reset the model to it's initial state (only seed nodes are activated), run:
+Finally, to reset the model to its initial state (only seed nodes are activated), run:
 ```python
 model.reset_model()
 ```
@@ -52,6 +52,12 @@ model.reset_model()
 All network diffusion models are stochastic, in that the nodes activated depend on random variables as
 well as the model parameters. Thus, resetting and re-running the diffusion process is important for
 obtaining useful information from these models.
+
+To make results reproducible, set the random number generator of the model using a seed or a NumPy generator:
+```python
+model.set_rng(42)
+```
+Alternatively, pass the `rng` argument when creating the model with one of the functions below.
 
 
 ## Independent Cascade Model
@@ -88,9 +94,9 @@ of `CyNetDiff`. For example, to use the well-known trivalency weighting scheme, 
 ```python
 from cynetdiff.utils import set_activation_random_sample, networkx_to_ic_model
 # Setting weights is done in-place.
-set_activation_random_sample(small_world_graph, {0.1, 0.01, 0.001})
+set_activation_random_sample(graph, {0.1, 0.01, 0.001})
 # Make sure to set the weights before creating the model.
-model, _ = networkx_to_ic_model(small_world_graph)
+model, _ = networkx_to_ic_model(graph)
 ```
 
 Custom weights can be set under the `"activation_prob"` data key on each edge in the starting `NetworkX` graph.
@@ -106,13 +112,13 @@ $$
 $$
 In words, this occurs if the influence of $u$'s active in-neighbors is at least $\theta_u$.
 
-To create a linear threshold model from an `NetworkX` graph `graph`, simply run:
+To create a linear threshold model from a directed `NetworkX` graph `graph`, simply run:
 
 ```python
 from cynetdiff.utils import networkx_to_lt_model
 model, _ = networkx_to_lt_model(graph)
 ```
 
-By default, the graph is made directed if it is not, and influences are set to the inverse of the in-degree,
+An undirected graph has to be converted first by calling `graph.to_directed()`. By default, influences are set to the inverse of the in-degree,
 i.e. $w_{v,u} = \frac{1}{|N^{in}(u)|}$. Custom influence values can be set under the `"influence"` data key on each edge
 in the starting `NetworkX` graph.

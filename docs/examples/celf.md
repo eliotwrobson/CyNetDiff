@@ -2,30 +2,33 @@
 
 ## Motivation and Problem Definition
 
-Suppose we are interested in computing the seed set which activates the most number of nodes in expectation.
+Suppose we are interested in computing the seed set which activates the largest number of nodes in expectation.
 This problem is known as [influence maximization](https://snap-stanford.github.io/cs224w-notes/network-methods/influence-maximization).
 Given a graph $G = (V,E)$ and a fixed budget $k$, we wish to choose a seed set $S \subseteq V$ such that $|S| = k$ and the influence
 $\sigma(S)$ on the graph is maximized.
 
 ## Overview of CELF
 
- A well-known algorithm for this problem is the [CELF](https://hautahi.com/im_greedycelf) algorithm, which is
-an optimized version of the greedy algorithm. At a high level, this algorithm works by greedily adding nodes to
+A well-known algorithm for this problem is the [CELF](https://hautahi.com/im_greedycelf) algorithm, which is
+an optimized version of the greedy algorithm. At a high level, this algorithm works by greedily adding the node to
 the seed set which has the highest marginal gain. This is repeated until the budget is exhausted.
 
 ```python
 import typing as t
-from cynetdiff.models import DiffusionModel
+from cynetdiff.models import IndependentCascadeModel, LinearThresholdModel
 from tqdm import trange
 import heapq
 
 
 def celf(
-    model: DiffusionModel, n: int, k: int, num_trials: int = 1_000
-) -> t.Tuple[t.Set[int], t.List[float]]:
+    model: t.Union[IndependentCascadeModel, LinearThresholdModel],
+    n: int,
+    k: int,
+    num_trials: int = 1_000,
+) -> t.Tuple[t.List[int], t.List[float]]:
     """
-    Input: graph object, number of seed nodes
-    Output: optimal seed set, resulting spread, time for each iteration
+    Input: model, number of nodes in the graph, number of seed nodes, number of simulations
+    Output: selected seeds in order, estimated influence after adding each of them
     Code adapted from this blog post:
     https://hautahi.com/im_greedycelf
     """
@@ -60,9 +63,14 @@ def celf(
         seeds.append(current_node)
         spreads.append(spread)
 
-    # Return the maximizing set S and the increasing spread values.
+    # Return the selected seeds and the increasing spread values.
     return seeds, spreads
 ```
+
+The first step uses `compute_candidate_gains`, which computes the marginal gain of each candidate
+separately. In contrast, `compute_marginal_gains` adds the given nodes on top of each other. Both functions return
+the influence of the current seed set as the first entry, and accept the argument `num_threads` to distribute the
+simulations over multiple threads.
 
 ## Running the Algorithm
 To see this in action, we can create a model as before and run our algorithm.
@@ -76,14 +84,14 @@ from cynetdiff.utils import networkx_to_ic_model, set_activation_random_sample
 n = 5_000
 # Randomly generate the graph
 ic_graph = nx.random_regular_graph(7, n).to_directed()
-# Set activation probabilites
+# Set activation probabilities
 set_activation_random_sample(ic_graph, {0.1, 0.01, 0.001})
 # Create corresponding model
 celf_ic_model, _ = networkx_to_ic_model(ic_graph)
 
 num_seeds = 20
 # Get best seed set returned by the algorithm
-celf_ic_seeds, ic_marg_gains = celf(celf_ic_model, n, num_seeds)
+celf_ic_seeds, ic_spreads = celf(celf_ic_model, n, num_seeds)
 ```
 
 ## Trying Different Models
@@ -92,7 +100,7 @@ The `celf` function also works with the Linear Threshold diffusion model:
 ```python
 from cynetdiff.utils import networkx_to_lt_model
 
-n = 5_00
+n = 500
 # Randomly generate the graph
 lt_graph = nx.random_regular_graph(7, n).to_directed()
 
@@ -101,5 +109,5 @@ celf_lt_model, _ = networkx_to_lt_model(lt_graph)
 
 num_seeds = 20
 # Get best seed set returned by the algorithm
-celf_lt_seeds, lt_marg_gains = celf(celf_lt_model, n, num_seeds)
+celf_lt_seeds, lt_spreads = celf(celf_lt_model, n, num_seeds)
 ```

@@ -77,8 +77,8 @@ def set_activation_weighted_cascade(graph: nx.DiGraph) -> None:
     Examples
     --------
     >>> import networkx as nx
-    >>> graph = nx.complete_graph(5)
-    >>> set_activation_weighted_cascade(graph, range_start=0.1, range_end=0.2)
+    >>> graph = nx.complete_graph(5).to_directed()
+    >>> set_activation_weighted_cascade(graph)
     >>> model, _ = networkx_to_ic_model(graph)
     """
     if not graph.is_directed():
@@ -112,7 +112,7 @@ def set_activation_random_sample(
     --------
     >>> import networkx as nx
     >>> graph = nx.complete_graph(5)
-    >>> set_activation_random_sample(graph, range_start=0.1, range_end=0.2)
+    >>> set_activation_random_sample(graph, {0.1, 0.01, 0.001})
     >>> model, _ = networkx_to_ic_model(graph)
     """
     weights = tuple(weight_set)
@@ -247,16 +247,17 @@ def networkx_to_lt_model(
     rng: RNGType = None,
 ) -> t.Tuple[LinearThresholdModel, NodeMappingDict]:
     """
-    Converts a NetworkX graph into a Linear Threshold model. Includes influence
-    values if they are defined on each edge under the key `"influence"`.
+    Converts a directed NetworkX graph into a Linear Threshold model. Includes influence
+    values if they are defined on each edge under the key `"influence"`. Undirected graphs
+    must be converted first using `graph.to_directed()`.
 
     Payoffs for each node are included if they are defined on each node under the key
     `"payoff"`.
 
     Parameters
     ----------
-    graph : nx.Graph or nx.DiGraph
-        A NetworkX graph or directed graph.
+    graph : nx.DiGraph
+        A NetworkX directed graph.
     rng : np.random.Generator | np.random.BitGenerator | None, optional
         Random number generator to use for the model. If not set, creates a new generator by default.
 
@@ -270,7 +271,7 @@ def networkx_to_lt_model(
     Examples
     --------
     >>> import networkx as nx
-    >>> graph = nx.erdos_renyi_graph(10, 0.5)
+    >>> graph = nx.erdos_renyi_graph(10, 0.5, directed=True)
     >>> model, _ = networkx_to_lt_model(graph)
     """
 
