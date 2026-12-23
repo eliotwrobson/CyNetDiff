@@ -61,6 +61,19 @@ cdef inline double random_uniform(RandomState* state) noexcept nogil:
     return <double>(next_random(state) >> 11) * (1.0 / 9007199254740992.0)
 
 
+# Sets of nodes, stored using one bit per node.
+cdef inline bint get_bit(const uint64_t* bits, unsigned int i) noexcept nogil:
+    return (bits[i >> 6] >> (i & 63)) & 1
+
+
+cdef inline void set_bit(uint64_t* bits, unsigned int i) noexcept nogil:
+    bits[i >> 6] |= <uint64_t>1 << (i & 63)
+
+
+cdef inline void clear_bit(uint64_t* bits, unsigned int i) noexcept nogil:
+    bits[i >> 6] &= ~(<uint64_t>1 << (i & 63))
+
+
 @cython.final
 cdef class Cascade:
     def __cinit__(self, size_t num_nodes, bint has_thresholds):
@@ -635,3 +648,168 @@ cdef class LinearThresholdModel(DiffusionModel):
         cascade.newly_active = cascade.num_active
         cascade.num_active = num_active
         random_state[0] = rng
+
+
+cdef class IncrementalSimulator:
+    def __cinit__(self, IndependentCascadeModel model not None, num_trials):
+        if num_trials < 1:
+            raise ValueError(f"Invalid number of trials: {num_trials}. Must be at least 1.")
+
+        self.model = model
+        self.num_trials = num_trials
+        self._seeds = []
+        self._influence = 0.0
+        self.words_per_trial = (len(model.starts) + 63) // 64
+        self.active.resize(self.words_per_trial * self.num_trials, 0)
+
+    @property
+    def seeds(self):
+        return list(self._seeds)
+
+    @property
+    def influence(self):
+        return self._influence
+
+    def compute_gains(self, candidates, *, num_threads=1):
+        return self._compute(list(candidates), num_threads, False)
+
+    def add_seed(self, seed, *, num_threads=1):
+        gain, = self._compute([seed], num_threads, True)
+        self._seeds.append(seed)
+        self._influence += gain
+        return gain
+
+    def _compute(self, nodes, num_threads, keep):
+        n = len(self.model.starts)
+
+        for node in nodes:
+            if not (isinstance(node, int) and 0 <= node < n):
+                raise ValueError(
+                    f"Invalid node: {node}. Must be in the range [0, {n-1}]"
+                )
+
+        for seed in set(nodes).intersection(self._seeds):
+            raise ValueError(f"Node {seed} is already a seed.")
+
+        if num_threads < 1:
+            raise ValueError(f"Invalid number of threads: {num_threads}. Must be at least 1.")
+
+        random_seed = next_random(&self.model.random_state)
+        num_threads = min(num_threads, self.num_trials)
+
+        if num_threads == 1:
+            totals = self._compute_totals(nodes, random_seed, 0, self.num_trials, keep)
+        else:
+            bounds = [self.num_trials * i // num_threads for i in range(num_threads + 1)]
+
+            # Every trial is only used by one thread, so they never write to the same memory.
+            with ThreadPoolExecutor(num_threads) as executor:
+                futures = [
+                    executor.submit(
+                        self._compute_totals, nodes, random_seed, bounds[i], bounds[i + 1], keep
+                    )
+                    for i in range(num_threads)
+                ]
+                results = [future.result() for future in futures]
+
+            totals = [sum(values) for values in zip(*results, strict=True)]
+
+        return [total / self.num_trials for total in totals]
+
+    def _compute_totals(self, nodes, random_seed, first_trial, last_trial, keep):
+        cdef cvector[unsigned int] nodes_vec = nodes
+        cdef cvector[double] totals = cvector[double](nodes_vec.size(), 0.0)
+        cdef uint64_t seed = random_seed
+        cdef uint64_t first = first_trial
+        cdef uint64_t last = last_trial
+        cdef bint keep_active = keep
+
+        with nogil:
+            self._run_trials(nodes_vec, seed, first, last, keep_active, totals)
+
+        return totals
+
+    cdef void _run_trials(
+        self,
+        const cvector[unsigned int]& nodes,
+        uint64_t random_seed,
+        uint64_t first_trial,
+        uint64_t last_trial,
+        bint keep,
+        cvector[double]& totals,
+    ) noexcept nogil:
+        # Adds the payoffs of the nodes activated by each of the given nodes to totals. If
+        # keep is not set, they are deactivated again before continuing with the next one.
+        cdef const unsigned int* starts = &self.model.starts[0]
+        cdef const unsigned int* edges = &self.model.edges[0]
+        cdef const float* activation_probs = NULL
+        cdef const float* edge_probabilities = NULL
+        cdef const float* payoffs = NULL
+        cdef float activation_prob = self.model.activation_prob
+        cdef size_t last_node = self.model.starts.shape[0] - 1
+        cdef size_t num_edges = self.model.edges.shape[0]
+
+        # Working variables
+        cdef RandomState random_state
+        cdef cvector[unsigned int] queue
+        cdef uint64_t* active
+        cdef uint64_t trial
+        cdef double total
+        cdef unsigned int node
+        cdef unsigned int child
+        cdef size_t next_index
+        cdef size_t range_end
+        cdef size_t i
+        cdef size_t j
+
+        if self.model.activation_probs is not None:
+            activation_probs = &self.model.activation_probs[0]
+        if self.model._edge_probabilities is not None:
+            edge_probabilities = &self.model._edge_probabilities[0]
+        if self.model.payoffs is not None:
+            payoffs = &self.model.payoffs[0]
+
+        for trial in range(first_trial, last_trial):
+            # Same as above, the results do not depend on the number of threads.
+            random_state = make_random_state(random_seed, trial)
+            active = self.active.data() + trial * self.words_per_trial
+
+            for i in range(nodes.size()):
+                node = nodes[i]
+
+                # There is no gain if the node is already active.
+                if get_bit(active, node):
+                    continue
+
+                set_bit(active, node)
+                queue.clear()
+                queue.push_back(node)
+                total = 0.0
+                next_index = 0
+
+                while next_index < queue.size():
+                    node = queue[next_index]
+                    next_index += 1
+                    total += payoffs[node] if payoffs != NULL else 1.0
+                    range_end = starts[node + 1] if node < last_node else num_edges
+
+                    for j in range(starts[node], range_end):
+                        if activation_probs != NULL:
+                            activation_prob = activation_probs[j]
+
+                        if edge_probabilities == NULL:
+                            if random_uniform(&random_state) >= activation_prob:
+                                continue
+                        elif edge_probabilities[j] > activation_prob:
+                            continue
+
+                        child = edges[j]
+                        if not get_bit(active, child):
+                            set_bit(active, child)
+                            queue.push_back(child)
+
+                totals[i] += total
+
+                if not keep:
+                    for j in range(queue.size()):
+                        clear_bit(active, queue[j])

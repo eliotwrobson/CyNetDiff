@@ -94,6 +94,60 @@ num_seeds = 20
 celf_ic_seeds, ic_spreads = celf(celf_ic_model, n, num_seeds)
 ```
 
+## Avoiding Repeated Simulations
+
+The function above simulates the diffusion process of all previous seeds again whenever it updates marginal gains.
+For the Independent Cascade model, the `IncrementalSimulator` class keeps the state of every simulation instead, so
+that each seed is only simulated once. This makes the algorithm much faster, in particular for large budgets:
+
+```python
+from cynetdiff.models import IncrementalSimulator
+
+
+def incremental_celf(
+    model: IndependentCascadeModel,
+    n: int,
+    k: int,
+    num_trials: int = 1_000,
+    num_threads: int = 1,
+) -> t.Tuple[t.List[int], t.List[float]]:
+    """
+    Input: model, number of nodes in the graph, number of seed nodes, number of simulations
+    Output: selected seeds in order, estimated influence after adding each of them
+    """
+
+    simulator = IncrementalSimulator(model, num_trials)
+
+    # Entries are the negated gain, the node, and the number of seeds when it was computed
+    gains = simulator.compute_gains(range(n), num_threads=num_threads)
+    marg_gain = [(-gain, node, 0) for node, gain in enumerate(gains)]
+    heapq.heapify(marg_gain)
+    spreads = []
+
+    for num_seeds in range(k):
+        # Gains can only decrease, so stop once the largest one is up to date
+        while marg_gain[0][2] != num_seeds:
+            _, node, _ = heapq.heappop(marg_gain)
+            (gain,) = simulator.compute_gains([node], num_threads=num_threads)
+            heapq.heappush(marg_gain, (-gain, node, num_seeds))
+
+        _, node, _ = heapq.heappop(marg_gain)
+        simulator.add_seed(node, num_threads=num_threads)
+        spreads.append(simulator.influence)
+
+    return simulator.seeds, spreads
+
+
+incremental_seeds, incremental_spreads = incremental_celf(celf_ic_model, n, num_seeds)
+```
+
+The simulator needs one bit of memory per node for each simulation. Since the simulations of previous seeds are
+reused, estimate the influence of the final seeds using new simulations when comparing algorithms:
+
+```python
+influence = celf_ic_model.compute_marginal_gains(incremental_seeds, [], 10_000)[0]
+```
+
 ## Trying Different Models
 The `celf` function also works with the Linear Threshold diffusion model:
 

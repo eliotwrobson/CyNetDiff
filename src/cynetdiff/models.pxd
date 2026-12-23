@@ -103,3 +103,25 @@ cdef class LinearThresholdModel(DiffusionModel):
 
     # Mostly for testing
     cpdef void _assign_thresholds(self, float[:] _node_thresholds)
+
+
+cdef class IncrementalSimulator:
+    cdef readonly IndependentCascadeModel model
+    cdef readonly size_t num_trials
+    cdef list _seeds
+    cdef double _influence
+
+    # One bit per node for every trial, which is set if the node is active. This takes less
+    # memory than a list of active nodes, and fits in the cache for larger graphs.
+    cdef cvector[uint64_t] active
+    cdef size_t words_per_trial
+
+    cdef void _run_trials(
+        self,
+        const cvector[unsigned int]& nodes,
+        uint64_t random_seed,
+        uint64_t first_trial,
+        uint64_t last_trial,
+        bint keep,
+        cvector[double]& totals,
+    ) noexcept nogil

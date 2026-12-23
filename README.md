@@ -77,6 +77,10 @@ avg = total / n_sim
 ### Advanced Usage
 See the [documentation](https://eliotwrobson.github.io/CyNetDiff/examples/activated/).
 
+For influence maximization, the `IncrementalSimulator` class computes the marginal gains of new seeds
+without simulating the previous seeds again. See the
+[influence maximization example](https://eliotwrobson.github.io/CyNetDiff/examples/celf/#avoiding-repeated-simulations).
+
 ## Citation
 
 If you use this code in your research, please use the following citation:

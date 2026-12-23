@@ -423,3 +423,115 @@ class LinearThresholdModel(DiffusionModel):
         >>> model.compute_candidate_gains([0, 1, 2], [3, 4], 100)
         [3.0, 1.0, 1.0]
         """
+
+class IncrementalSimulator:
+    """
+    Computes marginal gains for a set of seeds that grows over time, as in greedy algorithms
+    for influence maximization. The state of every simulation is kept, so the diffusion
+    process of each seed is only simulated once. This can be much faster than
+    `compute_candidate_gains` of the model, which simulates it again in every call.
+
+    Only supports the Independent Cascade model. Uses the random number generator of the model,
+    but does not change its seeds or activated nodes. All gains are estimated using the same
+    simulations of the seeds, so their errors are not independent of each other.
+
+    Needs one bit of memory per node for each trial, e.g. 125 MB for 1,000,000 nodes and 1,000
+    trials. An instance must not be used by several threads at once. Use the `num_threads`
+    arguments instead.
+
+    Parameters
+    ----------
+    model : IndependentCascadeModel
+        The model to simulate.
+    num_trials : int
+        Number of randomized trials to run. Must be at least 1.
+
+    Examples
+    ----------
+    >>> simulator = IncrementalSimulator(model, 1_000)
+    >>> gains = simulator.compute_gains([0, 1, 2])
+    >>> simulator.add_seed(gains.index(max(gains)))
+    4.21
+    >>> simulator.compute_gains([3, 4])
+    [1.35, 2.08]
+    """
+
+    def __init__(self, model: IndependentCascadeModel, num_trials: int) -> None: ...
+    @property
+    def model(self) -> IndependentCascadeModel:
+        """The model that is simulated."""
+
+    @property
+    def num_trials(self) -> int:
+        """The number of randomized trials."""
+
+    @property
+    def seeds(self) -> t.List[int]:
+        """The seeds in the order in which they were added."""
+
+    @property
+    def influence(self) -> float:
+        """
+        The average influence of the current seeds. Computed using payoffs if set, otherwise
+        the number of activated nodes is used.
+        """
+
+    def compute_gains(self, candidates: t.Iterable[int], *, num_threads: int = 1) -> t.List[float]:
+        """
+        Computes the marginal gain of adding each candidate to the current seeds. Candidates
+        are not added on top of each other, and the seeds do not change.
+
+        Parameters
+        ----------
+        candidates : Iterable[int]
+            Nodes to compute marginal gains for. Must not contain current seeds. Can be empty.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
+
+        Returns
+        ----------
+        List[float]
+            The marginal gain of each candidate in order. Unlike the result of
+            `compute_candidate_gains`, this does not start with the influence of the seeds.
+
+        Raises
+        ------
+        ValueError
+            If a candidate is not in the graph, or is already a seed.
+
+        Examples
+        ----------
+        >>> simulator.compute_gains([3, 4])
+        [1.35, 2.08]
+        """
+
+    def add_seed(self, seed: int, *, num_threads: int = 1) -> float:
+        """
+        Adds a node to the seeds, and simulates its diffusion process in every trial.
+
+        Parameters
+        ----------
+        seed : int
+            The node to add. Must not be a seed already.
+        num_threads : int, optional
+            Number of threads to distribute the trials over. Defaults to 1. This does not
+            affect which random numbers are used, so results are the same up to rounding.
+
+        Returns
+        ----------
+        float
+            The marginal gain of the seed. This is a new estimate, so it can differ from the
+            result of `compute_gains`.
+
+        Raises
+        ------
+        ValueError
+            If the node is not in the graph, or is already a seed.
+
+        Examples
+        ----------
+        >>> gain = simulator.add_seed(3)
+        >>> simulator.seeds
+        [3]
+        """
