@@ -89,6 +89,14 @@ test-command = "pytest {project}/tests"
 [tool.cibuildwheel.linux]
 # numpy has no wheels for 32-bit Linux either, so users would need to compile it.
 archs = ["x86_64"]
+# Supports older Linux distributions than the default image.
+manylinux-x86_64-image = "manylinux2014"
+
+[[tool.cibuildwheel.overrides]]
+# The first numpy version with wheels for Python 3.14 is 2.3.2, which needs a newer image.
+select = "cp314-*"
+test-requires = ["pytest", "networkx", "numpy>=2.3.2"]
+manylinux-x86_64-image = "manylinux_2_28"
 
 ### Start of static analyis tools ###
 
