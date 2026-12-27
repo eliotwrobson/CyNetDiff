@@ -46,31 +46,26 @@ Over `n_sim = 1_000`, we can record the number of simulations
 where a node is activated:
 
 ```python
+from collections import Counter
+
 n_sim = 1_000
-times_seen = dict()
+times_seen = Counter()
 
 for _ in range(n_sim):
     model.reset_model()
     model.advance_until_completion()
 
-    for activated_node in model.get_activated_nodes():
-        if activated_node not in times_seen:
-            times_seen[activated_node] = 0
-
-        # Increment seen counter for each node
-        times_seen[activated_node] += 1
+    # Increment the counter of each activated node
+    times_seen.update(model.get_activated_nodes())
 ```
 
 ## Getting the most frequently activated nodes
 
-The `times_seen` dictionary now contains the number of simulations
+The `times_seen` counter now contains the number of simulations
 each node has been activated in. To get the top `l = 50` activated nodes,
 we can run the following:
 
 ```python
-nodes_sorted_by_activation_frequency = sorted(
-    times_seen.items(), key=lambda pair: -pair[1]
-)
 l = 50
-print(nodes_sorted_by_activation_frequency[:l])
+print(times_seen.most_common(l))
 ```

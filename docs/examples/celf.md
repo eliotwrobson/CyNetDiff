@@ -13,95 +13,22 @@ A well-known algorithm for this problem is the [CELF](https://hautahi.com/im_gre
 an optimized version of the greedy algorithm. At a high level, this algorithm works by greedily adding the node to
 the seed set which has the highest marginal gain. This is repeated until the budget is exhausted.
 
-```python
-import typing as t
-from cynetdiff.models import IndependentCascadeModel, LinearThresholdModel
-from tqdm import trange
-import heapq
+The best way to compute the marginal gains depends on the model:
 
-
-def celf(
-    model: t.Union[IndependentCascadeModel, LinearThresholdModel],
-    n: int,
-    k: int,
-    num_trials: int = 1_000,
-) -> t.Tuple[t.List[int], t.List[float]]:
-    """
-    Input: model, number of nodes in the graph, number of seed nodes, number of simulations
-    Output: selected seeds in order, estimated influence after adding each of them
-    Code adapted from this blog post:
-    https://hautahi.com/im_greedycelf
-    """
-
-    print("Computing marginal gains.")
-    # First, compute the marginal gains of all nodes at once
-    gains = model.compute_candidate_gains([], list(range(n)), num_trials)[1:]
-    marg_gain = [(-gain, node) for node, gain in enumerate(gains)]
-
-    # Convert to heap
-    heapq.heapify(marg_gain)
-
-    max_mg, selected_node = heapq.heappop(marg_gain)
-    seeds = [selected_node]
-    spread = -max_mg
-    spreads = [spread]
-
-    print("Greedily selecting nodes.")
-    # Greedily select remaining nodes
-    for _ in trange(k - 1):
-        while True:
-            _, current_node = heapq.heappop(marg_gain)
-            new_mg_neg = -model.compute_marginal_gains(seeds, [current_node], num_trials)[1]
-
-            # Gains can only decrease, so no other node can be better than this
-            if not marg_gain or new_mg_neg <= marg_gain[0][0]:
-                break
-            else:
-                heapq.heappush(marg_gain, (new_mg_neg, current_node))
-
-        spread += -new_mg_neg
-        seeds.append(current_node)
-        spreads.append(spread)
-
-    # Return the selected seeds and the increasing spread values.
-    return seeds, spreads
-```
-
-The first step uses `compute_candidate_gains`, which computes the marginal gain of each candidate
-separately. In contrast, `compute_marginal_gains` adds the given nodes on top of each other. Both functions return
-the influence of the current seed set as the first entry, and accept the argument `num_threads` to distribute the
-simulations over multiple threads.
-
-## Running the Algorithm
-To see this in action, we can create a model as before and run our algorithm.
-We'll be using the [trivalency weighting scheme](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/msr-tr-2010-2_v2.pdf)
-to set our activation probabilities:
-
-```python
-import networkx as nx
-from cynetdiff.utils import networkx_to_ic_model, set_activation_random_sample
-
-n = 5_000
-# Randomly generate the graph
-ic_graph = nx.random_regular_graph(7, n).to_directed()
-# Set activation probabilities
-set_activation_random_sample(ic_graph, {0.1, 0.01, 0.001})
-# Create corresponding model
-celf_ic_model, _ = networkx_to_ic_model(ic_graph)
-
-num_seeds = 20
-# Get best seed set returned by the algorithm
-celf_ic_seeds, ic_spreads = celf(celf_ic_model, n, num_seeds)
-```
+- For the Independent Cascade model, use `IncrementalSimulator`, which is the fastest option.
+- For the Linear Threshold model, use `compute_candidate_gains`.
 
 ## Avoiding Repeated Simulations
 
-The function above simulates the diffusion process of all previous seeds again whenever it updates marginal gains.
-For the Independent Cascade model, the `IncrementalSimulator` class keeps the state of every simulation instead, so
-that each seed is only simulated once. This makes the algorithm much faster, in particular for large budgets:
+A simple implementation simulates the diffusion process of all previous seeds again whenever it updates a marginal
+gain. The `IncrementalSimulator` class keeps the state of every simulation instead, so that each seed is only
+simulated once. This makes the algorithm much faster, in particular for large budgets:
 
 ```python
-from cynetdiff.models import IncrementalSimulator
+import heapq
+import typing as t
+
+from cynetdiff.models import IncrementalSimulator, IndependentCascadeModel
 
 
 def incremental_celf(
@@ -136,35 +63,119 @@ def incremental_celf(
         spreads.append(simulator.influence)
 
     return simulator.seeds, spreads
+```
 
+## Running the Algorithm
+To see this in action, we can create a model and run our algorithm.
+We'll be using the [trivalency weighting scheme](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/msr-tr-2010-2_v2.pdf)
+to set our activation probabilities:
 
-incremental_seeds, incremental_spreads = incremental_celf(celf_ic_model, n, num_seeds)
+```python
+import networkx as nx
+from cynetdiff.utils import networkx_to_ic_model, set_activation_random_sample
+
+n = 5_000
+# Randomly generate the graph
+ic_graph = nx.random_regular_graph(7, n).to_directed()
+# Set activation probabilities
+set_activation_random_sample(ic_graph, {0.1, 0.01, 0.001})
+# Create corresponding model
+ic_model, _ = networkx_to_ic_model(ic_graph)
+
+num_seeds = 20
+# Get best seed set returned by the algorithm
+ic_seeds, ic_spreads = incremental_celf(ic_model, n, num_seeds)
+```
+
+Models label the nodes from `0` to `n - 1`, in the order of `ic_graph.nodes`. To get the nodes of the original graph,
+convert the seeds back:
+
+```python
+nodes = list(ic_graph.nodes)
+seed_nodes = [nodes[seed] for seed in ic_seeds]
 ```
 
 The simulator needs one bit of memory per node for each simulation. Since the simulations of previous seeds are
 reused, estimate the influence of the final seeds using new simulations when comparing algorithms:
 
 ```python
-influence = celf_ic_model.compute_marginal_gains(incremental_seeds, [], 10_000)[0]
+influence = ic_model.compute_influence(ic_seeds, 10_000, num_threads=4)
 ```
 
-## Trying Different Models
-The `celf` function also works with the Linear Threshold diffusion model:
+## Linear Threshold Model
+
+`IncrementalSimulator` only supports the Independent Cascade model. For the Linear Threshold model, use
+`compute_candidate_gains`, which only simulates the current seeds once for all of the given candidates. The function
+below therefore updates several candidates at once. Usually, only a few of them need to be updated, so it starts with
+a single candidate and doubles their number every time:
+
+```python
+from cynetdiff.models import LinearThresholdModel
+
+
+def celf(
+    model: t.Union[IndependentCascadeModel, LinearThresholdModel],
+    n: int,
+    k: int,
+    num_trials: int = 1_000,
+    num_threads: int = 1,
+) -> t.Tuple[t.List[int], t.List[float]]:
+    """
+    Input: model, number of nodes in the graph, number of seed nodes, number of simulations
+    Output: selected seeds in order, estimated influence after adding each of them
+    """
+
+    # The first entry of the result is the influence of the current seeds
+    gains = model.compute_candidate_gains([], list(range(n)), num_trials, num_threads=num_threads)[1:]
+
+    # Entries are the negated gain, the node, and the number of seeds when it was computed
+    marg_gain = [(-gain, node, 0) for node, gain in enumerate(gains)]
+    heapq.heapify(marg_gain)
+    seeds: t.List[int] = []
+    spreads: t.List[float] = []
+    spread = 0.0
+
+    for num_seeds in range(k):
+        batch_size = 1
+
+        # Gains can only decrease, so stop once the largest one is up to date
+        while marg_gain[0][2] != num_seeds:
+            batch = []
+            while marg_gain and len(batch) < batch_size and marg_gain[0][2] != num_seeds:
+                batch.append(heapq.heappop(marg_gain)[1])
+
+            gains = model.compute_candidate_gains(seeds, batch, num_trials, num_threads=num_threads)[1:]
+            for gain, node in zip(gains, batch):
+                heapq.heappush(marg_gain, (-gain, node, num_seeds))
+
+            batch_size *= 2
+
+        neg_gain, node, _ = heapq.heappop(marg_gain)
+        seeds.append(node)
+        spread -= neg_gain
+        spreads.append(spread)
+
+    return seeds, spreads
+```
+
+We can run it in the same way:
 
 ```python
 from cynetdiff.utils import networkx_to_lt_model
 
-n = 500
+n_lt = 500
 # Randomly generate the graph
-lt_graph = nx.random_regular_graph(7, n).to_directed()
+lt_graph = nx.random_regular_graph(7, n_lt).to_directed()
 
-# Set weighting scheme
-celf_lt_model, _ = networkx_to_lt_model(lt_graph)
+# Uses the inverse of the in-degree as the influence of each edge
+lt_model, _ = networkx_to_lt_model(lt_graph)
 
-num_seeds = 20
 # Get best seed set returned by the algorithm
-celf_lt_seeds, lt_spreads = celf(celf_lt_model, n, num_seeds)
+lt_seeds, lt_spreads = celf(lt_model, n_lt, num_seeds, num_threads=4)
 ```
+
+Avoid calling `compute_marginal_gains` once for each candidate, since this simulates the current seeds every time.
+That function adds the given nodes on top of each other, so it is meant for the gains of a known sequence of seeds.
 
 ## Seeds With Activation Probabilities
 
@@ -177,7 +188,7 @@ import numpy as np
 
 from cynetdiff.models import ReverseReachableSets
 
-rr_sets = ReverseReachableSets(celf_ic_model, 100_000, num_threads=4)
+rr_sets = ReverseReachableSets(ic_model, 100_000, num_threads=4)
 
 # Every node is active with probability 0.1
 seed_probs = np.full(n, 0.1)

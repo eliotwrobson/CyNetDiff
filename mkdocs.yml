@@ -103,6 +103,7 @@ nav:
       - examples/preliminaries.md
       - examples/activated.md
       - examples/celf.md
+      - examples/performance.md
   - API:
       - api/index.md
       - Utilities: api/utils.md

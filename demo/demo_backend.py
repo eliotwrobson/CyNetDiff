@@ -8,7 +8,7 @@ import random
 import time
 import typing as t
 import warnings
-from collections import defaultdict
+from collections import Counter
 from functools import wraps
 
 import matplotlib.pyplot as plt
@@ -20,7 +20,7 @@ import pooch
 from coloraide import Color
 from tqdm.notebook import tqdm, trange
 
-from cynetdiff.models import DiffusionModel
+from cynetdiff.models import IncrementalSimulator
 from cynetdiff.utils import networkx_to_ic_model
 
 DiffusionGraphT = t.Union[nx.Graph, nx.DiGraph]
@@ -143,17 +143,8 @@ def diffuse_ndlib(graph: DiffusionGraphT, seeds: SeedSetT, num_samples: int) -> 
 
 @timing
 def diffuse_cynetdiff(graph: DiffusionGraphT, seeds: SeedSetT, num_samples: int) -> float:
-    model, _ = networkx_to_ic_model(graph)
-    model.set_seeds(seeds)
-
-    total_activated = 0.0
-
-    for _ in trange(num_samples):
-        model.reset_model()
-        model.advance_until_completion()
-        total_activated += model.get_num_activated_nodes()
-
-    return total_activated / num_samples
+    model, node_mapping = networkx_to_ic_model(graph)
+    return model.compute_influence([node_mapping[seed] for seed in seeds], num_samples)
 
 
 # Mini benchmark function
@@ -213,20 +204,18 @@ def diffusion_get_frequencies(graph: DiffusionGraphT, seeds: t.Set[int], num_tri
     Get the frequency dict from the network diffusion.
     """
 
-    model, _ = networkx_to_ic_model(graph)
-    model.set_seeds(seeds)
+    model, node_mapping = networkx_to_ic_model(graph)
+    model.set_seeds([node_mapping[seed] for seed in seeds])
 
-    activated_nodes_dict: t.DefaultDict[int, int] = defaultdict(lambda: 0)
+    counts: t.Counter[int] = Counter()
 
     for _ in trange(num_trials):
         model.reset_model()
         model.advance_until_completion()
-        activated_nodes = model.get_activated_nodes()
+        counts.update(model.get_activated_nodes())
 
-        for node in activated_nodes:
-            activated_nodes_dict[node] += 1
-
-    return dict(activated_nodes_dict)
+    # The model uses its own labels, so convert them back.
+    return {node: counts[label] for node, label in node_mapping.items() if label in counts}
 
 
 def plot_num_nodes_activated(
@@ -256,8 +245,8 @@ def plot_num_nodes_activated(
 
     # Get all the data for graphs
     for model_name, graph, seeds in model_data_tuples:
-        model, _ = networkx_to_ic_model(graph)
-        model.set_seeds(seeds)
+        model, node_mapping = networkx_to_ic_model(graph)
+        model.set_seeds([node_mapping[seed] for seed in seeds])
 
         all_trials_infected_nodes: t.List[t.List[int]] = []
 
@@ -480,7 +469,6 @@ class GraphDownloader(metaclass=Singleton):
 
 
 def compute_marginal_gain(
-    cynetdiff_model: DiffusionModel,
     ndlib_model: t.Any,
     graph: DiffusionGraphT,
     new_node: int,
@@ -502,29 +490,7 @@ def compute_marginal_gain(
     - The average marginal gain in the spread of influence by adding the new node.
     """
 
-    if method == "cynetdiff":
-        original_spread = 0
-        new_spread = 0
-        # If no seeds at the beginning, original spread is always just zero.
-        if len(seeds) > 0:
-            cynetdiff_model.set_seeds(seeds)
-
-            for _ in range(num_trials):
-                cynetdiff_model.reset_model()
-                cynetdiff_model.advance_until_completion()
-                original_spread += cynetdiff_model.get_num_activated_nodes()
-
-        new_seeds = seeds.union({new_node})
-        cynetdiff_model.set_seeds(new_seeds)
-
-        for _ in range(num_trials):
-            cynetdiff_model.reset_model()
-            cynetdiff_model.advance_until_completion()
-            new_spread += cynetdiff_model.get_num_activated_nodes()
-
-        return (new_spread - original_spread) / num_trials
-
-    elif method == "ndlib":
+    if method == "ndlib":
         total_activated_old = 0.0
         total_activated_new = 0.0
 
@@ -569,6 +535,38 @@ def compute_marginal_gain(
         raise ValueError(f'Invalid method "{method}"')
 
 
+def celf_cynetdiff(graph: DiffusionGraphT, k: int, num_trials: int) -> t.Tuple[t.Set[int], t.List[float]]:
+    """
+    CELF algorithm using the simulator from CyNetDiff, which only simulates each seed once.
+    """
+
+    model, _ = networkx_to_ic_model(graph)
+    simulator = IncrementalSimulator(model, num_trials)
+
+    # Entries are the negated gain, the node, and the number of seeds when it was computed
+    print("Computing initial marginal gains.")
+    gains = simulator.compute_gains(range(graph.number_of_nodes()))
+    marg_gain = [(-gain, node, 0) for node, gain in enumerate(gains)]
+    heapq.heapify(marg_gain)
+    spreads = []
+
+    print("Performing greedy selection.")
+    for num_seeds in trange(k):
+        # Gains can only decrease, so stop once the largest one is up to date
+        while marg_gain[0][2] != num_seeds:
+            _, node, _ = heapq.heappop(marg_gain)
+            (gain,) = simulator.compute_gains([node])
+            heapq.heappush(marg_gain, (-gain, node, num_seeds))
+
+        _, node, _ = heapq.heappop(marg_gain)
+        simulator.add_seed(node)
+        spreads.append(simulator.influence)
+
+    # The model uses its own labels, so convert them back.
+    nodes = list(graph.nodes())
+    return {nodes[seed] for seed in simulator.seeds}, spreads
+
+
 @timing
 def celf(
     graph: DiffusionGraphT, k: int, method: MethodsT, num_trials: int = 1_000
@@ -581,8 +579,8 @@ def celf(
     """
 
     print(f"Starting CELF algorithm with {method} backend.")
-    # Make cynetdiff model
-    cynetdiff_model, _ = networkx_to_ic_model(graph)
+    if method == "cynetdiff":
+        return celf_cynetdiff(graph, k, num_trials)
 
     # NDLib Model
     ndlib_model = ep.IndependentCascadesModel(graph)
@@ -613,7 +611,6 @@ def celf(
         marg_gain.append(
             (
                 -compute_marginal_gain(
-                    cynetdiff_model,
                     ndlib_model,
                     dir_graph,
                     node,
@@ -635,9 +632,8 @@ def celf(
     print("Performing greedy selection.")
     for _ in trange(k - 1):
         while True:
-            current_mg, current_node = heapq.heappop(marg_gain)
+            _, current_node = heapq.heappop(marg_gain)
             new_mg_neg = -compute_marginal_gain(
-                cynetdiff_model,
                 ndlib_model,
                 dir_graph,
                 current_node,
@@ -646,10 +642,11 @@ def celf(
                 method,
             )
 
-            if new_mg_neg <= current_mg:
+            # Gains can only decrease, so no other node can be better than this
+            if not marg_gain or new_mg_neg <= marg_gain[0][0]:
                 break
             else:
-                heapq.heappush(marg_gain, (current_mg, current_node))
+                heapq.heappush(marg_gain, (new_mg_neg, current_node))
 
         spread += -new_mg_neg
         seeds.add(current_node)

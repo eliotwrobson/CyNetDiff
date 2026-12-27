@@ -58,11 +58,18 @@ model.get_num_activated_nodes()
 
 The output from the last line is the number of nodes activated in a single
 simulation of the model. To get the average number of activated nodes
-across `n_sim = 1_000` simulations, we can replace the last line in the
-above with the following:
+across `n_sim = 1_000` simulations, use `compute_influence`, which can use
+several threads:
 
 ```python
 n_sim = 1_000
+avg = model.compute_influence(seeds, n_sim, num_threads=4)
+```
+
+If more information about each simulation is needed, we can also run them in a loop. This
+computes the same average:
+
+```python
 total = 0.0
 
 for _ in range(n_sim):
@@ -74,14 +81,9 @@ for _ in range(n_sim):
 avg = total / n_sim
 ```
 
-If only the average is needed, this does the same and can use several threads:
-
-```python
-avg = model.compute_influence(seeds, n_sim, num_threads=4)
-```
-
 ### Advanced Usage
-See the [documentation](https://eliotwrobson.github.io/CyNetDiff/examples/activated/).
+See the [documentation](https://eliotwrobson.github.io/CyNetDiff/examples/activated/), and the
+[performance tips](https://eliotwrobson.github.io/CyNetDiff/examples/performance/) for which method to use for each task.
 
 For influence maximization, the `IncrementalSimulator` class computes the marginal gains of new seeds
 without simulating the previous seeds again. See the

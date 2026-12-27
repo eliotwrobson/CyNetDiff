@@ -281,6 +281,10 @@ class IndependentCascadeModel(DiffusionModel):
         Averages over num_trials number of randomized activations. Scores are computed using payoffs
         if set, otherwise the number of activated nodes is used.
 
+        To compare candidates for the next seed, use `compute_candidate_gains` instead of calling this
+        once for each candidate, which simulates seed_set again every time. For greedy algorithms,
+        `IncrementalSimulator` is even faster.
+
         Parameters
         ----------
         seed_set : Iterable[int]
@@ -322,6 +326,9 @@ class IndependentCascadeModel(DiffusionModel):
 
         Every gain is estimated from all trials, but the estimates of different candidates are
         not independent of each other, as they share these simulations.
+
+        If the seed set grows over time, as in greedy algorithms, use `IncrementalSimulator`, which
+        does not simulate previous seeds again.
 
         Parameters
         ----------
@@ -401,6 +408,9 @@ class LinearThresholdModel(DiffusionModel):
         Computes the marginal gain of adding each seed in new_seeds on top of the original seed_set.
         Averages over num_trials number of randomized activations. Scores are computed using payoffs
         if set, otherwise the number of activated nodes is used.
+
+        To compare candidates for the next seed, use `compute_candidate_gains` instead of calling this
+        once for each candidate, which simulates seed_set again every time.
 
         Parameters
         ----------
