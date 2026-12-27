@@ -1,4 +1,5 @@
 ndlib==5.1.1
+six==1.17.0  # Needed by ndlib, which does not declare it
 networkx==3.2.1
 tqdm==4.66.2
 pooch==1.8.1

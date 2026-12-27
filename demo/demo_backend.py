@@ -229,8 +229,9 @@ def plot_num_nodes_activated(
     If plot_iqr is True, plots the interquartile range and horizontal lines.
     """
 
-    # Generate distinct colors for each graph using Coloraide
-    colors = [Color.random("srgb") for _ in model_data_tuples]
+    # Use a fixed palette, so that the colors are easy to tell apart
+    palette = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    colors = [Color(palette[i % len(palette)]) for i in range(len(model_data_tuples))]
 
     # Generate distinct lighter-colors for each graph for IQR plotting
     light_colors = []
